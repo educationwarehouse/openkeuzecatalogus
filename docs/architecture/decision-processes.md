@@ -1,8 +1,8 @@
 # Decision Processes and Keuzecanvas
 
 Keuzecanvas supports a teaching team in selecting learning materials and recording the resulting
-vision. The web interface in `py4web/apps/private` is deliberately thin: the workflow, access
-rules, and persistence live in `shared_code/modules/decision_processes`.
+vision. Workflow logic, access rules, and persistence live in
+`shared_code/modules/decision_processes`. The web interface lives in `py4web/apps/private`.
 
 ## Structure and Access
 

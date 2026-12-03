@@ -107,7 +107,7 @@ Variables are evaluated in this exact sequence. The order matters because later 
 reference values from earlier ones.
 
 1. **Host identity**: `HOSTINGDOMAIN`, `APPLICATION_NAME`, `PROJECT`
-2. **Environment tier**: `STATE_OF_DEVELOPMENT` (ONT \| TEST \| DEMO \| PRD)
+2. **Environment tier**: `STATE_OF_DEVELOPMENT` (ONT \| TEST \| ACC \| PRD)
     - Controls all subsequent defaults via `StateOfDevelopment`
 3. **Network exposure**: `INTERNET_ACCESSIBLE`, `CERTRESOLVER`
     - Production-like tiers default to internet-accessible + Let's Encrypt
@@ -164,7 +164,7 @@ New environment variables may be added as features evolve. The `setup` task is d
 
 Set via `tasks.py:StateOfDevelopment` (see [local-setup.md](local-setup.md) for the environment tier concept). Different defaults:
 
-| Variable               | ONT/TEST             | DEMO/PRD    |
+| Variable               | ONT/TEST             | ACC/PRD     |
 | ---------------------- | -------------------- | ----------- |
 | `ACCEPT_DEFAULTS`      | offered (default: 1) | not offered |
 | `ERROR_SIGNAL_BACKEND` | `mock`               | `ntfy`      |
@@ -236,4 +236,4 @@ For auditors and reviewers, these criteria must all be met:
 - [ ] `shared_keys/`, `shared_cache/`, `shared_applog/`, `shared_user_storage/`, and `py4web/password.txt` are all gitignored.
 - [ ] A new team member can reproduce a working environment by following the [onboarding checklist](#onboarding-checklist) above without access to any prior `.env` snapshot.
 - [ ] `edwh setup` is re-runnable: running it again does not overwrite existing values unless the user explicitly provides new input.
-- [ ] Production-like environments (`STATE_OF_DEVELOPMENT` = DEMO, PRD) require explicit value entry; unsafe defaults are not silently accepted.
+- [ ] Production-like environments (`STATE_OF_DEVELOPMENT` = ACC, PRD) require explicit value entry; unsafe defaults are not silently accepted.

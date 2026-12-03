@@ -13,6 +13,81 @@ INTRODUCTION_REGION = "package_overview#package-overview-introduction"
 PARTICIPATION_TITLE_REGION = "components/catalogue_participation#catalogue-participation-title"
 
 
+@pytest.mark.parametrize("identifier", ["index#planning-card-text-3", "index#themes-card-text"])
+def test_editor_preserves_enter_blank_paragraphs(page: Page, identifier: str) -> None:
+    """Normal Enter keeps a blank paragraph and the card's text color after a reload."""
+    email, password = _create_verified_user(page, prefix="content-paragraph", admin=True)
+    _login_as_user(page, email=email, password=password)
+    page.emulate_media(reduced_motion="reduce")
+    page.goto(f"{BASE_URL}/")
+    region = page.locator(f"[data-name='{identifier}']")
+    original_content = region.inner_html()
+
+    try:
+        page.locator(".ct-ignition__button--edit").click()
+        paragraph = region.locator("p").first
+        paragraph.click()
+        paragraph.press("ControlOrMeta+A")
+        paragraph.press_sequentially("Eerste alinea")
+        paragraph.press("Enter")
+        region.locator("[contenteditable]").press("Enter")
+        region.locator("[contenteditable]").press_sequentially("Laatste alinea")
+        with page.expect_response(f"{BASE_URL}/api/content-editable/save") as saved:
+            page.locator(".ct-ignition__button--confirm").click()
+        assert saved.value.ok
+
+        page.reload()
+        paragraphs = region.locator("p")
+        expect(paragraphs).to_have_count(3)
+        expect(paragraphs.nth(0)).to_have_text("Eerste alinea")
+        expect(paragraphs.nth(1).locator("br")).to_have_count(1)
+        expect(paragraphs.nth(2)).to_have_text("Laatste alinea")
+        for paragraph in paragraphs.all():
+            assert paragraph.evaluate("element => getComputedStyle(element).color") != "rgb(255, 255, 255)"
+    finally:
+        restored = page.request.post(f"{BASE_URL}/api/content-editable/save", form={identifier: original_content})
+        assert restored.ok
+
+
+def test_editor_theme_color_can_be_changed_and_removed(page: Page) -> None:
+    """Theme colors replace each other on selected text and persist after reloading."""
+    email, password = _create_verified_user(page, prefix="content-accent", admin=True)
+    _login_as_user(page, email=email, password=password)
+    page.goto(f"{BASE_URL}/")
+    identifier = "index#hero-title"
+    region = page.locator(f"[data-name='{identifier}']")
+    original_content = region.inner_html()
+
+    try:
+        for color, color_class, expected_color in (
+            ("Groen", "okl-text-color--green", "rgb(85, 195, 153)"),
+            ("Oranje", "okl-text-color--orange", "rgb(255, 136, 0)"),
+            ("Standaard tekstkleur", "", ""),
+        ):
+            page.locator(".ct-ignition__button--edit").click()
+            title = region.locator("h1")
+            title.click()
+            title.press("ControlOrMeta+A")
+            accent_tool = page.locator(".ct-tool--accent")
+            # ContentTools enables tools on a 100ms poll and ignores clicks on a disabled tool
+            expect(accent_tool).not_to_have_class(re.compile(r"\bct-tool--disabled\b"))
+            accent_tool.click()
+            page.get_by_role("dialog", name="Tekstkleur kiezen").get_by_role("button", name=color, exact=True).click()
+            with page.expect_response(f"{BASE_URL}/api/content-editable/save") as saved:
+                page.locator(".ct-ignition__button--confirm").click()
+            assert saved.value.ok
+            page.reload()
+            if color_class:
+                expect(region.locator("mark")).to_have_count(1)
+                expect(region.locator("mark")).to_have_class(color_class)
+                expect(region.locator("mark")).to_have_css("color", expected_color)
+            else:
+                expect(region.locator("mark")).to_have_count(0)
+    finally:
+        restored = page.request.post(f"{BASE_URL}/api/content-editable/save", form={identifier: original_content})
+        assert restored.ok
+
+
 @pytest.mark.parametrize(
     ("status", "color_class"),
     [

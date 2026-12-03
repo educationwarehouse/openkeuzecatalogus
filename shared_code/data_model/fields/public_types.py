@@ -24,6 +24,7 @@ def render_public_payloads() -> str:
         "",
         "import datetime as dt",
         "import typing as t",
+        "from shared_code.data_model.constants import ProductTieredPricing",
         "",
     ]
     for payload_name, model in PUBLIC_MODELS.items():

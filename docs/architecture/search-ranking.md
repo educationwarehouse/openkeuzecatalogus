@@ -7,9 +7,11 @@ The weights that decide the ordering live in the database, not in code, and are 
 
 Both live in `shared_code/data_model/mixins/search.py`.
 
-- `SearchMixin`: legacy ranking by field order. The position of a field in `search_fields`
-  determines its rank; there is nothing to configure. Used by `AuthUser`, `Supplier`,
-  `Vision`, and `Organisation`.
+- `SearchMixin`: fixed ranking by match quality, then field order; there is nothing to configure.
+  Used by `AuthUser`, `Supplier`, `Vision`, and `Organisation`. Per search term, text fields score
+  an exact match above a prefix, a prefix above a later word starting with the term, and that above
+  a match anywhere. Within one quality, the field listed earlier in `search_fields` wins. With
+  several terms, a row is only as relevant as its weakest term; the total of all terms breaks ties.
 - `RankedSearchMixin`: weighted ranking driven by the `search_rank_weight` table.
   Used by `Product` and `Method`.
 
@@ -52,7 +54,8 @@ descending, ahead of any ordering the caller already applied.
 
 Query parsing (`parsed_search_terms`) is shell-like: terms are split on whitespace, quoted
 phrases stay together, and a leading `-` marks an exclude term. Exclude terms filter rows out and
-never contribute to the score.
+never contribute to the score. An empty (`NULL`) searched field counts as not containing the excluded
+term, so it does not filter the row out.
 
 Trigram matching requires the `pg_trgm` extension, enabled both at database init
 (`postgres/extensions.sql`) and by migration `enable_pg_trgm_and_unaccent_20060000_001`. The similarity
@@ -62,11 +65,16 @@ admin page.
 ## Global Admin Search
 
 The administrator-only global search, available at `admin/search` and through its navigation
-search control (`Ctrl/Cmd+K`), uses the shared `SearchMixin` matching behaviour rather than the
-configurable catalogue-ranking rules above. It searches fixed admin tiles, the Logs cards, and Kennisnet
+search control (`Ctrl/Cmd+K`), calls each model's own `search()`. Products and methods therefore use
+the configurable `RankedSearchMixin` rules above; the other entity types use the fixed `SearchMixin`
+ranking. It searches fixed admin tiles, the Logs cards, and Kennisnet
 catalogue tabs by title or an explicit alias such as `users` for Gebruikersbeheer. Screen results reuse
 their labels, icons, and destinations in the preview and full search page. It also searches boards, schools, locations,
 teaching teams, suppliers, methods, products, and visions, then links each row to its relevant admin grid.
+
+Both search implementations select their score as `search_rank`. The preview shows up to three
+results per entity type, but only those with the same `search_rank` as the best one; it does not
+fill up with weaker matches.
 
 Product, method, and supplier search models have GIN trigram indexes on `name` and `olid` for
 this search. The other entity types remain in scope and use their normal configured search fields.

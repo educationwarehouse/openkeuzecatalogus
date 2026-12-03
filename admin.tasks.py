@@ -9,7 +9,7 @@ from rich import print as rprint
 from rich.table import Table
 
 # local:
-from task_support import parse_boolean_result, py4web_call
+from task_support import py4web_call
 
 
 def _ui_success(message: str) -> None:
@@ -30,16 +30,17 @@ def _default_name_from_email(email: str) -> tuple[str, str]:
 
 @task(flags={"disabled": ("disabled", "d")})
 def featureflag(ctx: Context, flag_name: str, disabled: bool = False) -> None:
-    """Set a feature flag. Use 'all' to set all."""
-    py4web_call(
+    """Set a feature flag. Use 'all' to set all.
+
+    Flags are stored in the database and read per request, so no restart is needed.
+    """
+    data = py4web_call(
         ctx,
         "toggle_feature",
         args={"feature": flag_name, "enabled": "off" if disabled else "on"},
-        result_parser=parse_boolean_result,
     )
-
-    # needs restart after switching flag:
-    edwh.tasks.up(ctx, service=["py4web"])
+    state = "aan" if data.get("enabled") else "uit"
+    _ui_success(f"Feature flag(s) {', '.join(data.get('features', [])) or '-'} staan nu {state}.")
 
 
 @task(aliases=("list",))

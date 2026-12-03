@@ -16,4 +16,5 @@
 
 # Repo-level tooling.
 edwh[pip,bundler,files,uptime,devdb]>=1.12.0
+edwh-mcp-plugin
 locust==2.46.6

@@ -1,6 +1,5 @@
 """Kennisnet-specific import queries used by admin interfaces."""
 
-import typing as t
 import uuid
 
 from pgskewer.helpers import queue_job
@@ -8,11 +7,11 @@ from typedal import TypeDAL
 
 from shared_code.data_model.tables import (
     KENNISNET_COVERAGE_STATUS_LABELS,
-    ImporterRun,
     ImporterRunEvent,
     KennisnetCoverageStatus,
 )
 from shared_code.modules.scrapers.admin_imports import (
+    ImporterRunPage,
     KennisnetCoverageGroup,
     KennisnetImportPollContext,
     KennisnetSupplierOutcome,
@@ -21,9 +20,14 @@ from shared_code.modules.scrapers.admin_imports import (
     _serialize_kennisnet_import_run,
     _validation_error_groups,
     finished_importer_runs,
+    import_document_title,
+    importer_run_page,
+    live_import_progress,
     metric_label,
-    serialize_run,
+    pending_job,
 )
+
+KENNISNET_IMPORT_SUBJECT = "Kennisnet-import"
 
 
 def start_kennisnet_import(db: TypeDAL) -> str:
@@ -52,79 +56,64 @@ def build_kennisnet_import_poll_context(db: TypeDAL, job_key: str, poll_url: str
     )
     if result:
         job_status = str(result[0][0])
+        status = "success" if job_status == "successful" else "failure"
+        status_message = "Import voltooid" if job_status == "successful" else "Import mislukt"
         return {
-            "status": "success" if job_status == "successful" else "failure",
-            "status_message": "Import voltooid" if job_status == "successful" else "Import mislukt",
+            "status": status,
+            "status_message": status_message,
             "pgqueuer_status": job_status,
             "job_key": job_key,
             "poll_url": poll_url,
             "progress": None,
+            "stalled_seconds": None,
+            "document_title": import_document_title(KENNISNET_IMPORT_SUBJECT, status, status_message),
         }
 
-    pending = db.executesql(
-        """
-        SELECT status
-            FROM pgqueuer
-            WHERE dedupe_key = %(job_key)s
-            LIMIT 1;
-        """,
-        placeholders={"job_key": job_key},
-    )
+    pending = pending_job(db, job_key)
     if not pending:
+        status_message = "Import is uit de wachtrij verwijderd"
         return {
             "status": "failure",
-            "status_message": "Import is uit de wachtrij verwijderd",
+            "status_message": status_message,
             "pgqueuer_status": "missing",
             "job_key": job_key,
             "poll_url": poll_url,
             "progress": None,
+            "stalled_seconds": None,
+            "document_title": import_document_title(KENNISNET_IMPORT_SUBJECT, "failure", status_message),
         }
 
-    pending_status = str(pending[0][0])
+    status_message = "Wachten in de wachtrij..." if pending["status"] == "queued" else "Importeren..."
+    progress = live_import_progress(job_key)
     return {
         "status": "pending",
-        "status_message": "Wachten in de wachtrij..." if pending_status == "queued" else "Importeren...",
-        "pgqueuer_status": pending_status,
+        "status_message": status_message,
+        "pgqueuer_status": pending["status"],
         "job_key": job_key,
         "poll_url": poll_url,
-        "progress": kennisnet_import_progress(job_key),
+        "progress": progress,
+        "stalled_seconds": pending["stalled_seconds"],
+        "document_title": import_document_title(
+            KENNISNET_IMPORT_SUBJECT,
+            "pending",
+            status_message,
+            progress=progress,
+            stalled_seconds=pending["stalled_seconds"],
+        ),
     }
 
 
-def kennisnet_import_progress(job_key: str) -> dict[str, int] | None:
-    """Return the current Kennisnet image-upload progress snapshot."""
-    run = ImporterRun.where((ImporterRun.job_key == job_key) & (ImporterRun.phase == "images")).first()
-    if not run:
-        return None
-    event = ImporterRunEvent.where(
-        (ImporterRunEvent.run_gid == run.gid)
-        & (ImporterRunEvent.event_type == "progress")
-        & (ImporterRunEvent.metric == "live")
-    ).first()
-    if not event or not event.details:
-        return None
-    return t.cast(dict[str, int], event.details | {"image_suppliers_completed": int(event.value or 0)})
+def kennisnet_import_history_page(page: int = 1, page_size: int = 25) -> ImporterRunPage:
+    """Return one page of retained aggregate Kennisnet imports, newest first.
 
-
-def list_kennisnet_import_history_runs() -> list[SerializedImporterRun]:
-    """Return the retained aggregate Kennisnet imports, newest first."""
-    runs = (
-        finished_importer_runs()
-        .where(source="edu-v-kennisnet-import")
-        .join("warnings")
-        .select(orderby=~ImporterRun.started_at)
-        .collect()
+    Only the run rows and whether each run had errors or warnings are loaded:
+    joining every warning of every run made this page slow.
+    """
+    return importer_run_page(
+        finished_importer_runs().where(source="edu-v-kennisnet-import"),
+        page=page,
+        page_size=page_size,
     )
-
-    if not runs:
-        return []
-
-    error_run_gids = set(
-        ImporterRunEvent.where(ImporterRunEvent.run_gid.belongs(runs.column("gid")))
-        .where(event_type="error")
-        .column(ImporterRunEvent.run_gid, groupby=ImporterRunEvent.run_gid)
-    )
-    return [serialize_run(run, has_errors=run.gid in error_run_gids) for run in runs]
 
 
 def kennisnet_import_coverage(run_gid: str) -> list[KennisnetCoverageGroup]:

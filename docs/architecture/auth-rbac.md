@@ -26,7 +26,7 @@ They get a synthetic identity such as `service:supplier-sync`.
 
 ## Memberships and Permissions
 
-The project treats RBAC memberships as the main source of authorization truth.
+Authorization is based primarily on RBAC memberships.
 
 - Memberships answer "which identities does this actor belong to?"
 - Permissions answer "what may this identity do to another identity?"
@@ -117,6 +117,19 @@ Py4web route guards are thin wrappers around the same auth model:
 Most admin routes use the `ROLE_ADMIN`-based `admin()` fixture. Supplier self-service
 routes use `admin_or_supplier()`, which accepts either `ROLE_ADMIN` or `ROLE_SUPPLIER`
 and then relies on policy-scoped queries to restrict the visible rows.
+
+## Site Access
+
+On installs with `SITE_ACCESS=members` (the default for acceptance), access is restricted to admins,
+members of `acceptance@internal`, and members of any organisation, supplier, or teaching team
+(`{gid}@team`). The check reads the actor's recursive roles once per request; see
+[Acceptance environments and install profiles](../deployment/acceptance-environments.md).
+
+Registration on a `members` install is allowed for an address with a user identity or with an
+organisation or supplier email domain (`AuthSupportBackend.may_join_members_site`). Retracting an
+invitation removes the membership but keeps the identity, so that address can still register and
+then sees the no-access page. This is intended because registering grants no access; site access is
+checked separately on every request.
 
 ## Mutation Rules
 

@@ -10,6 +10,7 @@ from pydal.validators import CRYPT
 from shared_code.data_model import AnyDict
 from shared_code.services.applog import Applogger
 from shared_code.util.env import bool_from_env
+from shared_code.util.env.state_of_development import StateOfDevelopment
 
 
 class EntreeOAuthService(Service, abc.ABC):
@@ -41,8 +42,12 @@ class EntreeOAuthService(Service, abc.ABC):
 
     @classmethod
     def from_env(cls) -> EntreeOAuthService:
-        """Instantiate the configured Entree OAuth service from environment variables."""
-        if bool_from_env("ENTREE_FAKE", default=False):
+        """Instantiate the configured Entree OAuth service from environment variables.
+
+        The fake service skips Kennisnet, so production-like installs (ACC, PRD) never get it.
+        """
+        is_ontwikkel = StateOfDevelopment.from_environ(default=StateOfDevelopment.ONT).is_ontwikkel()
+        if is_ontwikkel and bool_from_env("ENTREE_FAKE", default=False):
             from .fake import MockEntreeOAuthService
 
             return MockEntreeOAuthService.from_env()

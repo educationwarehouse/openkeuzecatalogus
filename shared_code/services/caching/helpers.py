@@ -5,7 +5,6 @@ import hashlib
 import os
 import time
 import typing as t
-from datetime import timedelta
 
 from typedal import TypedRows, TypedTable
 from typedal.types import Field, Row
@@ -62,7 +61,7 @@ def ttl_seconds(ttl: TTL) -> float | None:
     """Turn a ttl into seconds, or None when the entry should not expire on its own."""
     if ttl is None:
         return None
-    elif isinstance(ttl, timedelta):
+    elif isinstance(ttl, dt.timedelta):
         return ttl.total_seconds()
     else:
         return float(ttl)
@@ -157,7 +156,7 @@ def is_uuid_field(field: Field) -> bool:
 
 
 def read_field(row: Row, field: Field) -> t.Any | None:
-    """Read one field out of a raw row, tolerating shapes that do not carry it."""
+    """Return the field value, or None if the row lacks it or cannot be indexed by it."""
     try:
         return row[field]
     except KeyError, TypeError, AttributeError:

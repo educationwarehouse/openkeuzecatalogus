@@ -14,6 +14,7 @@ from shared_code.data_model.constants import (
     OrganisationType,
 )
 from shared_code.data_model.constants.organisation import ORG_TYPE_LABELS
+from shared_code.data_model.fields import TextArrayField
 from shared_code.data_model.mixins.search import SearchMixin
 from shared_code.data_model.representers.lists import comma_separated
 from shared_code.data_model.tables.base import EffdtTable
@@ -88,7 +89,7 @@ class OrganisationEd(EffdtTable):
     )
     brin = TypedField(str | None, label="BRIN")
     vestigingscode = TypedField(str | None, label="Vestigingscode")
-    email_domains = TypedField(list[str], label="Email Domeinen", represent=comma_separated, public=False)
+    email_domains = TextArrayField(label="Email Domeinen", represent=comma_separated, public=False)
     website = TypedField(str | None, label="Website", requires=IS_EMPTY_OR(IS_URL()))
     street = TypedField(str | None, label="Straat")
     number = TypedField(str | None, label="Nummer")

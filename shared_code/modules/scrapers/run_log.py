@@ -13,7 +13,12 @@ from shared_code.data_model.tables import (
     Product,
     Supplier,
 )
-from shared_code.modules.scrapers.types import ImportRunCountStat, ImportRunWarningStat, ImportStats
+from shared_code.modules.scrapers.types import (
+    ImportRunCountStat,
+    ImportRunWarningStat,
+    ImportStats,
+    SkippedImportEntity,
+)
 from shared_code.modules.scrapers.warnings import warning_details
 
 DEFAULT_RUN_RETENTION = 20
@@ -36,6 +41,34 @@ def reconcile_failed_importer_runs(db: TypeDAL) -> int:
         """,
     )
     return len(runs)
+
+
+def _record_skipped_entities(run_gid: str, skipped_entities: list[SkippedImportEntity]) -> None:
+    """Store skipped rows as one event per supplier and entity type to keep large skip lists compact."""
+    grouped: dict[tuple[str | None, str], list[SkippedImportEntity]] = {}
+    for skipped in skipped_entities:
+        grouped.setdefault((skipped.supplier_gid, skipped.entity_type), []).append(skipped)
+
+    for (supplier_gid, entity_type), group in grouped.items():
+        ImporterRunEvent.insert(
+            run_gid=run_gid,
+            supplier_gid=supplier_gid,
+            supplier_name=resolve_supplier_name(supplier_gid),
+            event_type="skipped",
+            metric="skipped",
+            entity_type=entity_type,
+            value=len(group),
+            details={
+                "items": [
+                    {
+                        "olid": skipped.entity_olid,
+                        "name": skipped.entity_name,
+                        "reasons": [reason.value for reason in skipped.reasons],
+                    }
+                    for skipped in group
+                ],
+            },
+        )
 
 
 def record_importer_run(
@@ -134,6 +167,8 @@ def record_importer_run(
                     "error_details": error_stat.error_details,
                 },
             )
+
+        _record_skipped_entities(run_gid, stats.skipped_entities)
 
         for outcome in stats.entity_outcomes:
             ImporterRunEvent.insert(

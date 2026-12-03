@@ -129,6 +129,53 @@ def _log_unresolved_method_keys_v1(candidates: ReplacementCandidates) -> None:
             logger.warning("Preserving method OLID %r: original source key is unavailable", old)
 
 
+def unregistered_supplier_olid_v1(gid: str) -> str:
+    """Return the unregistered OLID for a supplier GID with the generator frozen at this version."""
+    identifier = f"olid://unregistered/supplier/{slugify(gid)}"
+    hash_input = identifier
+    if gid != slugify(gid):
+        try:
+            UUID(gid)
+        except ValueError:
+            hash_input += "\0" + gid
+
+    return identifier + "#" + hashlib.shake_256(hash_input.encode()).hexdigest(2)
+
+
+def replace_isbn_supplier_olids_v1(db: TypeDAL, last_saved_by: str = "migration.replace_isbn_supplier_olids_v1") -> int:
+    """Append supplier versions whose GID-derived OLID was misread as an ISBN, preserving history."""
+    rows = db.executesql("""
+        SELECT DISTINCT gid::text, olid FROM supplier_ed
+        WHERE olid LIKE 'olid://isbn/%';
+    """)
+    replacements = {old: unregistered_supplier_olid_v1(gid) for gid, old in rows}
+
+    with no_triggers(db):
+        for old, new in replacements.items():
+            db.executesql(
+                """
+                INSERT INTO supplier_ed
+                SELECT migrated.* FROM (
+                    SELECT DISTINCT ON (gid, prio) * FROM supplier_ed
+                    ORDER BY gid, prio, effdt DESC, id DESC
+                ) latest CROSS JOIN LATERAL jsonb_populate_record(NULL::supplier_ed,
+                    to_jsonb(latest) || jsonb_build_object(
+                        'id', nextval('supplier_ed_id_seq'), 'olid', %(new)s,
+                        'effdt', utcnow(), 'sync_gid', uuidv7(),
+                        'created_at', utcnow(), 'updated_at', utcnow(),
+                        'last_saved_by', %(last_saved_by)s
+                    )
+                ) migrated WHERE latest.olid = %(old)s;
+                """,
+                placeholders={"old": old, "new": new, "last_saved_by": last_saved_by},
+            )
+
+    db.executesql("SELECT rebuild_supplier_model();")
+    logger.info("Replaced %s ISBN-shaped supplier OLIDs with new effective-dated versions", len(replacements))
+
+    return len(replacements)
+
+
 def backfill_collision_resistant_olids_v1(db: TypeDAL) -> None:
     """Insert method versions from existing keys; ISBN and UUID product IDs stay stable."""
     rows = db.executesql("""

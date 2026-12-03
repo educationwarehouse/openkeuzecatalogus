@@ -9,26 +9,31 @@ from typedal import TypeDAL
 
 from shared_code.data_model import ImporterRun, ImporterRunEvent, Supplier
 from shared_code.modules.scrapers.admin_imports import (
-    build_supplier_runs_context,
     can_start_import,
+    finished_importer_runs,
     format_job_result,
+    get_supplier_import_run,
     group_count_rows,
+    importer_event_count,
+    importer_row_validation_error_count,
+    importer_run_page,
     importer_count_rows,
     importer_error_rows,
+    live_import_progress,
     metric_label,
     run_status,
     serialize_run,
 )
 from shared_code.modules.scrapers.kennisnet_import_results import (
+    KennisnetImportPollContext,
     build_kennisnet_import_poll_context,
     get_kennisnet_import_run,
     get_kennisnet_import_run_by_job_key,
     kennisnet_import_coverage,
-    kennisnet_import_progress,
+    kennisnet_import_history_page,
     kennisnet_import_run_exists,
     kennisnet_import_supplier_outcomes,
     kennisnet_import_validation_errors,
-    list_kennisnet_import_history_runs,
     start_kennisnet_import,
 )
 
@@ -194,7 +199,7 @@ def test_group_count_rows_and_metric_label_build_display_groups(
     assert metric_label("custom_metric") == "custom metric"
 
 
-def test_serialize_run_and_build_supplier_runs_context_include_stats(
+def test_serialize_run_and_get_supplier_import_run_include_stats(
     migrated_db_per_file: None,
     db_per_file: TypeDAL,
     supplier_factory: t.Callable[..., Supplier],
@@ -255,9 +260,14 @@ def test_serialize_run_and_build_supplier_runs_context_include_stats(
         count_rows=importer_count_rows(run.gid)[run.gid],
         error_rows=importer_error_rows(run.gid)[run.gid],
     )
-    context = build_supplier_runs_context(supplier)
+    by_job_key = get_supplier_import_run(supplier.gid, "job-1", extras=("counts", "errors"))
+    by_gid = get_supplier_import_run(supplier.gid, run.gid, extras=("counts", "errors"))
+    other_supplier = get_supplier_import_run(str(uuid.uuid4()), "job-1")
 
     assert serialized["status"] == {"label": "Onvolledig", "badge_class": "text-bg-warning"}
+    # stored in UTC, shown in Dutch summer time
+    assert serialized["started_at"] == "25-06-2026 12:00:00"
+    assert serialized["finished_at"] == "25-06-2026 12:01:30"
     assert serialized["count_groups"] == [
         {
             "count_type": "method",
@@ -270,9 +280,50 @@ def test_serialize_run_and_build_supplier_runs_context_include_stats(
         }
     ]
     assert serialized["error_groups"] == [{"error_code": "missing-name", "count": 2}]
-    assert context["run_count"] == 1
-    assert context["recent_imports_label"] == "1 recente import"
-    assert context["runs"] == [serialized]
+    assert by_job_key == serialized
+    assert by_gid == serialized
+    assert other_supplier is None
+    assert importer_event_count(run.gid, "error") == 2
+    assert importer_event_count(run.gid, "error", metric="row_validation_failed") == 0
+
+
+def test_importer_run_page_lists_runs_newest_first_with_status_and_pages(
+    migrated_db_per_file: None,
+    db_per_file: TypeDAL,
+    supplier_factory: t.Callable[..., Supplier],
+) -> None:
+    """History pages are paginated and only need to know whether a run had errors or warnings."""
+    assert migrated_db_per_file is None
+
+    supplier = supplier_factory(
+        name="History Supplier",
+        email_domains=["run-history.example.test"],
+        endpoint_type="edu-v",
+    )
+    clean_run = _insert_importer_run(supplier, job_key=f"history-clean-{uuid.uuid4()}")
+    warning_run = _insert_importer_run(supplier, job_key=f"history-warning-{uuid.uuid4()}")
+    warning_run.update_record(started_at=dt.datetime(2026, 6, 26, 10, 0, 0), payload_json={"file_name": "a.json"})
+    ImporterRunEvent.insert(
+        run_gid=warning_run.gid,
+        supplier_gid=supplier.gid,
+        supplier_name=supplier.name,
+        entity_type="product",
+        event_type="warning",
+        metric="some-warning",
+    )
+    db_per_file.commit()
+
+    first_page = importer_run_page(finished_importer_runs(supplier_gid=supplier.gid), page=1, page_size=1)
+    second_page = importer_run_page(finished_importer_runs(supplier_gid=supplier.gid), page=2, page_size=1)
+
+    assert first_page["run_count"] == 2
+    assert first_page["page_count"] == 2
+    assert [run["gid"] for run in first_page["runs"]] == [warning_run.gid]
+    assert first_page["runs"][0]["file_name"] == "a.json"
+    assert first_page["runs"][0]["run_key"] == warning_run.job_key
+    assert first_page["runs"][0]["status"]["label"] == "Onvolledig"
+    assert [run["gid"] for run in second_page["runs"]] == [clean_run.gid]
+    assert second_page["runs"][0]["status"]["label"] == "Succes"
 
 
 def test_run_status_covers_failure_incomplete_and_success() -> None:
@@ -397,6 +448,8 @@ def test_kennisnet_import_validation_errors_groups_sorts_and_filters_invalid_eve
         },
         {"error_details": {"row_index": "3", "messages": ["Ongeldige index"]}},
         {"error_details": {"row_index": 4, "messages": "Geen lijst"}},
+        {"error_details": {"messages": ["Methode zonder rij"]}},
+        None,
     ):
         ImporterRunEvent.insert(
             run_gid=run.gid,
@@ -410,6 +463,9 @@ def test_kennisnet_import_validation_errors_groups_sorts_and_filters_invalid_eve
     db_per_file.commit()
 
     errors = kennisnet_import_validation_errors(run.gid)
+
+    # The tab badge counts exactly the rows the tab and export show, not method-level events.
+    assert importer_row_validation_error_count(run.gid) == 2
 
     assert errors == [
         {
@@ -451,6 +507,12 @@ def test_build_kennisnet_import_poll_context_reports_queue_lifecycle(
     )
     db_per_file.commit()
     running = build_kennisnet_import_poll_context(db_per_file, queued_job_key, "/poll/running")
+    db_per_file.executesql(
+        "UPDATE pgqueuer SET heartbeat = NOW() - INTERVAL '10 minutes' WHERE dedupe_key = %(job_key)s",
+        placeholders={"job_key": queued_job_key},
+    )
+    db_per_file.commit()
+    stalled = build_kennisnet_import_poll_context(db_per_file, queued_job_key, "/poll/stalled")
 
     completed_job_key = str(uuid.uuid4())
     completed_job = queue_job(
@@ -508,7 +570,7 @@ def test_build_kennisnet_import_poll_context_reports_queue_lifecycle(
     missing = build_kennisnet_import_poll_context(db_per_file, missing_job_key, "/poll/missing")
 
     def assert_poll_context(
-        context: t.Mapping[str, object],
+        context: KennisnetImportPollContext,
         *,
         status: str,
         pgqueuer_status: str,
@@ -556,6 +618,14 @@ def test_build_kennisnet_import_poll_context_reports_queue_lifecycle(
         job_key=missing_job_key,
         poll_url="/poll/missing",
     )
+    # a picked job whose worker stopped sending heartbeats is flagged before `fail_abandoned_jobs` fails it
+    assert running["stalled_seconds"] is None
+    assert stalled["status"] == "pending"
+    assert (stalled["stalled_seconds"] or 0) >= 600
+    assert stalled["document_title"] == "⚠ Achtergrondtaak reageert niet · Kennisnet-import"
+    assert queued["document_title"] == "⏳ Wachten in de wachtrij... · Kennisnet-import"
+    assert completed["document_title"] == "✓ Import voltooid · Kennisnet-import"
+    assert failed["document_title"] == "✗ Import mislukt · Kennisnet-import"
 
 
 def test_kennisnet_import_result_helpers_query_runs_coverage_and_progress(
@@ -591,7 +661,7 @@ def test_kennisnet_import_result_helpers_query_runs_coverage_and_progress(
     db_per_file.commit()
 
     queued_job_key = start_kennisnet_import(db_per_file)
-    history = list_kennisnet_import_history_runs()
+    history = kennisnet_import_history_page()["runs"]
     coverage = kennisnet_import_coverage(completed_run.gid)
 
     assert get_kennisnet_import_run(completed_run.gid, extras=()) == get_kennisnet_import_run_by_job_key(
@@ -605,5 +675,5 @@ def test_kennisnet_import_result_helpers_query_runs_coverage_and_progress(
         "label": "Geïmporteerd via Kennisnet",
         "publishers": [{"publisher": "Covered publisher", "coverage_status": "imported"}],
     }
-    assert kennisnet_import_progress(image_run.job_key) == {"images_uploaded": 4, "image_suppliers_completed": 2}
-    assert kennisnet_import_progress(queued_job_key) is None
+    assert live_import_progress(image_run.job_key) == {"images_uploaded": 4, "image_suppliers_completed": 2}
+    assert live_import_progress(queued_job_key) is None

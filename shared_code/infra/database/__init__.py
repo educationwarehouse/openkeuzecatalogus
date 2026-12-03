@@ -3,7 +3,7 @@
 from .advisory_locks import advisory_semaphore_context
 from .context import DatabaseContext
 from .lifecycle import catch_errors, database_context
-from .tables import MaterializedModel, rebuild_model
+from .tables import MaterializedModel, sync_model
 
 __all__ = [
     "DatabaseContext",
@@ -11,5 +11,5 @@ __all__ = [
     "advisory_semaphore_context",
     "catch_errors",
     "database_context",
-    "rebuild_model",
+    "sync_model",
 ]

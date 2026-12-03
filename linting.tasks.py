@@ -1,7 +1,7 @@
 """Project-specific lint tasks."""
 
 import ast
-import dataclasses
+import dataclasses as dc
 import importlib
 import re
 import typing as t
@@ -14,7 +14,7 @@ NOQA_PATTERN = re.compile(r"#\s*noqa:\s*(?P<codes>.*)", re.IGNORECASE)
 NOQA_CODE_PATTERN = re.compile(r"\b[A-Z]+[0-9]+\b")
 
 
-@dataclasses.dataclass(frozen=True)
+@dc.dataclass(frozen=True)
 class CustomLintViolation:
     """A single violation from a project-specific lint rule."""
 
@@ -36,7 +36,7 @@ class CustomLintChecker(t.Protocol):
         """Return violations for a parsed Python module."""
 
 
-@dataclasses.dataclass(frozen=True)
+@dc.dataclass(frozen=True)
 class CustomLintRule:
     """Project-specific lint rule definition."""
 
@@ -46,7 +46,7 @@ class CustomLintRule:
     project_checker: t.Callable[..., t.Sequence[CustomLintViolation]] | None = None
 
 
-@dataclasses.dataclass(frozen=True)
+@dc.dataclass(frozen=True)
 class SourceModule:
     """Parsed Python source and the names it imports."""
 
@@ -57,7 +57,7 @@ class SourceModule:
     imports: dict[str, str]
 
 
-@dataclasses.dataclass(frozen=True)
+@dc.dataclass(frozen=True)
 class SourceClass:
     """A class declaration available to static Endow graph inspection."""
 
@@ -66,7 +66,7 @@ class SourceClass:
     node: ast.ClassDef
 
 
-@dataclasses.dataclass(frozen=True)
+@dc.dataclass(frozen=True)
 class SourceFunction:
     """A source function declaration that can be resolved from a call site."""
 
@@ -395,6 +395,67 @@ def check_bare_star_default_arguments(
     return violations
 
 
+def node_violation(path: Path, node: ast.expr | ast.stmt, code: str, message: str) -> CustomLintViolation:
+    """Build a violation located at an AST node."""
+    return CustomLintViolation(
+        path=path,
+        line=node.lineno,
+        column=node.col_offset + 1,
+        code=code,
+        message=message,
+    )
+
+
+def is_test_path(path: Path) -> bool:
+    """Return whether a source file is a test module or test support code."""
+    return "tests" in path.parts or path.name.startswith("test_") or path.name == "conftest.py"
+
+
+def check_assert_without_message(path: Path, tree: ast.AST, code: str, message: str) -> t.Sequence[CustomLintViolation]:
+    """Find application-code assertions that do not explain why they should hold."""
+    if is_test_path(path):
+        return []
+
+    return [
+        node_violation(path, node, code, message)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assert) and node.msg is None
+    ]
+
+
+def check_dict_unpacking_merge(path: Path, tree: ast.AST, code: str, message: str) -> t.Sequence[CustomLintViolation]:
+    """Find dict displays that only unpack other mappings, such as `{**a, **b}`."""
+    return [
+        node_violation(path, node, code, message)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Dict) and len(node.keys) > 1 and all(key is None for key in node.keys)
+    ]
+
+
+def is_redirect_call(node: ast.expr) -> bool:
+    """Return whether an expression calls `redirect(...)` or `<module>.redirect(...)`."""
+    if not isinstance(node, ast.Call):
+        return False
+
+    if isinstance(node.func, ast.Name):
+        return node.func.id == "redirect"
+    elif isinstance(node.func, ast.Attribute):
+        return node.func.attr == "redirect"
+    else:
+        return False
+
+
+def check_redirect_without_return(
+    path: Path, tree: ast.AST, code: str, message: str
+) -> t.Sequence[CustomLintViolation]:
+    """Find `redirect(...)` calls used as a bare statement; `return` and `raise` both mark the exit."""
+    return [
+        node_violation(path, node, code, message)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Expr) and is_redirect_call(node.value)
+    ]
+
+
 class DefaultArgumentCallLinter(ast.NodeVisitor):
     """Find resolvable project calls that pass defaulted parameters positionally."""
 
@@ -565,6 +626,24 @@ CUSTOM_LINT_RULES: tuple[CustomLintRule, ...] = (
         code="EW005",
         message="pass defaulted parameters by keyword",
         project_checker=check_default_arguments_passed_positionally,
+    ),
+    CustomLintRule(
+        code="EW006",
+        message="give application-code assertions a message explaining why the condition should hold",
+        checker=check_assert_without_message,
+    ),
+    CustomLintRule(
+        code="EW007",
+        message=(
+            "merge dicts with `a | b` instead of `{**a, **b}`;"
+            " keep unpacking (with `# noqa: EW007`) when an operand is a mapping without `|` support"
+        ),
+        checker=check_dict_unpacking_merge,
+    ),
+    CustomLintRule(
+        code="EW008",
+        message="use `return redirect(...)` so the function visibly ends at the redirect",
+        checker=check_redirect_without_return,
     ),
 )
 

@@ -4,12 +4,9 @@ import dataclasses as dc
 import enum
 import typing as t
 
+from shared_code.data_model.constants import JsonObject, JsonPrimitive, JsonValue
 from shared_code.generated.import_payloads import ImportMethod, ImportProduct, ImportSupplier, ImportVision
 from shared_code.modules.scrapers.errors import ImportWarningCode
-
-type JsonPrimitive = str | int | float | bool | None
-type JsonValue = JsonPrimitive | dict[str, "JsonValue"] | list["JsonValue"]
-type JsonObject = dict[str, JsonValue]
 
 # status offsets (outside enum)
 OFFSET_ERR = 10
@@ -132,6 +129,17 @@ class ImportRunWarningStat:
 
 
 @dc.dataclass
+class SkippedImportEntity:
+    """One method or product row that was left out of an import, with every reason why."""
+
+    entity_type: t.Literal["method", "product"]
+    reasons: list[ImportWarningCode]
+    supplier_gid: str | None = None
+    entity_olid: str | None = None
+    entity_name: str | None = None
+
+
+@dc.dataclass
 class ImportAuxStats:
     """Minimal importer stats for entities that do not use full change buckets.
 
@@ -178,8 +186,11 @@ class ImportStats:
     error_stats: list[ImportRunErrorStat] = dc.field(default_factory=list)
     entity_outcomes: list[ImportEntityOutcome] = dc.field(default_factory=list)
     warning_stats: list[ImportRunWarningStat] = dc.field(default_factory=list)
+    skipped_entities: list[SkippedImportEntity] = dc.field(default_factory=list)
     count_stats: list[ImportRunCountStat] = dc.field(default_factory=list)
     supplier_type_stats: dict[str, SupplierTypeStats] = dc.field(default_factory=dict)
+    # Products this run imported; the image step only handles these, not every product of the supplier.
+    imported_product_olids: set[str] = dc.field(default_factory=set)
 
     def _iter_rows(self) -> list[tuple[str, ImportTypeStats]]:
         rows: list[tuple[str, ImportTypeStats]] = []
@@ -273,6 +284,7 @@ __all__ = [
     "JsonObject",
     "JsonPrimitive",
     "JsonValue",
+    "SkippedImportEntity",
     "SupplierTypeStats",
     "to_err_prio",
 ]

@@ -8,7 +8,7 @@ from typedal import TypeDAL
 from typedal.tables import TypedTable
 
 from shared_code.data_model import Method, MethodEd, Product, ProductEd, Supplier, VisionEd
-from shared_code.data_model.constants import get_themes
+from shared_code.data_model.constants import ProductTieredPricing, get_themes
 from shared_code.data_model.fields import is_public_readable_field
 from shared_code.modules.auth import AuthAdapter
 from shared_code.modules.methods import MethodBackend
@@ -107,6 +107,44 @@ def test_product_detail_exposes_only_public_fields_and_prefers_method_visions(
         "content": "Method vision",
         "properties": {},
     }
+
+
+def test_product_detail_exposes_stored_price_tiers(
+    migrated_db_per_file: None,
+    db_per_file: TypeDAL,
+    supplier_factory: t.Callable[..., Supplier],
+    method_factory: t.Callable[..., MethodEd],
+    product_factory: t.Callable[..., ProductEd],
+) -> None:
+    """Price tiers survive the JSON column and appear next to the base price in the public payload."""
+    assert migrated_db_per_file is None
+    tiered_pricing: ProductTieredPricing = {
+        "price_type": "schoolSize",
+        "tiers": [
+            {"qty": 200, "price_excl": 157.02, "price_incl": 190.0},
+            {"qty": 400, "price_excl": 239.67, "price_incl": 290.0},
+            {"qty": 750, "price_excl": 322.31, "price_incl": 390.0},
+        ],
+    }
+
+    supplier = supplier_factory(name="Tier Supplier", email_domains=["product-tiers.example.test"])
+    method = method_factory(supplier_gid=supplier.gid, olid="product-tiers-method", name="Tier Method")
+    product = product_factory(
+        supplier_gid=supplier.gid,
+        method_gid=method.gid,
+        olid="product-tiers-product",
+        name="BruutTAAL",
+        recommended_price=90.0,
+        recommended_price_excl=74.38,
+        tiered_pricing=tiered_pricing,
+    )
+
+    detail = _make_product_backend(db_per_file).get_public_product_detail(product.gid)
+
+    assert detail is not None
+    assert detail["product"]["recommended_price"] == 90.0
+    assert detail["product"]["recommended_price_excl"] == 74.38
+    assert detail["product"]["tiered_pricing"] == tiered_pricing
 
 
 def test_method_detail_excludes_removed_products_and_falls_back_to_supplier_visions(

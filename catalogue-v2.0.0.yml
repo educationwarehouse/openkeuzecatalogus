@@ -244,6 +244,9 @@ components:
             type: string
             enum:
               - school-all
+              # Local addition: missing from the released spec, added upstream by EDUVRFC-107 (Catalogue API 2.1.0-rc.1):
+              # https://edu-v.atlassian.net/wiki/spaces/AFSPRAKENS/pages/1530560524
+              - school-admin
               - school-studies
               - school-subjects
               - school-groups

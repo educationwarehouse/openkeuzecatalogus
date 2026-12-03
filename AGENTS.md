@@ -30,6 +30,7 @@ Python syntax guideline:
 
 - In Python 3.14, add `from __future__ import annotations` only when a file actually needs postponed annotation evaluation for correctness or compatibility.
 - Do not add the future import by default to every file.
+- Import typing as `import typing as t` and reference members as `t.X` (for example `t.Literal`, `t.TypedDict`); never use `from typing import ...`. Likewise use `import datetime as dt` (`dt.datetime`, `dt.timedelta`) and `import dataclasses as dc` (`@dc.dataclass`, `dc.field`). Ruff enforces this through `ICN001`/`ICN003`.
 
 JavaScript code style:
 
@@ -58,6 +59,10 @@ Important: names like `products`, `payment_api`, and `lms_api` are placeholders,
 
 ## Testing and Type-Checking Rules
 
+- Run tests only through the `test` tool of the `edwh` MCP server (edwh-mcp-plugin). Never run `pytest`, `edwh test`, `edwh test.run` or the test containers directly.
+- Only when the `edwh` MCP tools are not available in your session: do not install anything or run tests another way; stop and ask the user to set the server up. One-time setup for the user: install the dev dependencies as in the README quick start (`uv pip install .[dev]`, which includes `edwh-mcp-plugin`), then register a stdio MCP server named `edwh` with the command `venv/bin/edwh mcp`, run from the project root, in their agent client's own configuration. The repository does not ship client-specific MCP config files.
+- The `test` tool wraps `edwh test.run`, which stops the whole Docker stack before running and again afterwards. Because every run stops the stack, ask the user for permission before running tests, unless the user has explicitly asked you to run tests in the current request. Always narrow runs with `args`, for example `["-a", "shared-code", "-k", "test_name"]` (suites: `tasks`, `migrate`, `pgq`, `shared-code`, `py4web`, `web`). Run the tool without `args` (every suite) only when the user explicitly asks for the full suite. After a run, tell the user that the stack has to be started again.
+
 - Browser tests must exercise real application routes, templates and widgets using prepared test records. Do not inject hand-written widget HTML, replace page content or fulfill successful application responses with duplicated markup. Test-only setup endpoints may prepare data, but must not render substitute pages or widgets. Request interception is appropriate for deliberate network failures or delays and external integrations, while successful application responses must come from the application.
 
 - Do not use `monkeypatch.setattr` in tests; steer the user toward proper integration tests. Use it only when the user explicitly asks for it.
@@ -68,6 +73,14 @@ Important: names like `products`, `payment_api`, and `lms_api` are placeholders,
 
 - Do not nest conditional expressions in Python or JavaScript/TypeScript. Use explicit `if`/`elif`/`else` or `if`/`else if`/`else` branches instead.
 - Use `if`/`elif`/`else` (or `if`/`else if`/`else` in JavaScript/TypeScript) for mutually exclusive alternatives instead of repeated standalone `if` statements. Standalone `if` guard clauses are fine, but do not disguise an alternative-selection chain as repeated guards, even when each branch returns early.
+
+## Date and Time Rules
+
+- Store and compute datetimes in UTC; show them to users in Europe/Amsterdam time.
+- In Python, get the current time with `shared_code.util.time.utcnow()`. Never use `datetime.now()`, `date.today()`, `datetime.utcnow()` or `fromtimestamp()` without `dt.UTC`. For today's date as users see it, use `display_today()`.
+- In SQL, use the `utcnow()` database function for defaults and for comparisons with `timestamp` columns, not `CURRENT_TIMESTAMP` or `NOW()`.
+- Naive datetimes from the database are UTC. Format them for users with `dutch_date` (or `to_display_timezone()`), never with a bare `strftime`, `isoformat()` or raw template output. Datetime fields shown in grids need `represent=dutch_date`, because py4web's default display shows UTC as if it were local time.
+- Do not rely on the container or Postgres timezone. It is pinned to UTC as a safeguard, but code must be correct without it.
 
 ## Knowledge Gained / Feedback Log
 
@@ -96,7 +109,7 @@ Entries:
 - `2026-05-21` - Tuple readability limit: if a tuple grows beyond ~3 fields, replace it with a named structure (prefer `TypedDict` here) so code remains maintainable and self-documenting.
 - `2026-05-25` - pyDAL `executesql` parameterization: use supported parameterized t-strings (`t"..."`) where possible or `%(name)s` placeholders with a `placeholders` mapping. Both safely bind values. Do not interpolate SQL values with f-strings, `.format()`, or string concatenation.
 - `2026-06-11` - Package-directory convention and future imports: `modules`, `data_model`, `services`, `infra`, and `util` should be package directories rather than flat files; in Python 3.14, add `from __future__ import annotations` only when a file actually needs it.
-- `2026-06-25` - Test execution preference: do not run `pytest` yourself in this repo; leave test execution to the user unless they explicitly ask for it.
+- `2026-06-25` - Test execution preference: do not run `pytest` yourself in this repo; leave test execution to the user unless they explicitly ask for it. Superseded by the 2026-11-19 edwh MCP test entry below.
 - `2026-07-09` - Migration safety rule: do not modify existing migrations by default; create a new migration instead, and avoid `IF EXISTS` checks or schema introspection unless the user explicitly requests changes to an existing migration.
 - `2026-07-10` - Integration-test preference: do not use `monkeypatch.setattr`; steer toward proper integration tests unless the user explicitly asks for monkeypatching.
 - `2026-07-10` - Suppression-comment prohibition: never add `# ty: ignore`, `# type: ignore`, or `# noqa` comments unless the user explicitly asks for the specific suppression.
@@ -109,7 +122,7 @@ Entries:
 - `2026-10-05` - Integration branch protection: agents must never merge into staging or sprint-draft branches. Merge the target branch into the feature branch when updating it; opening and babysitting a PR means monitoring checks and addressing feedback while leaving the PR open for the user to merge.
 - `2026-10-06` - Superset exports are read-only: never edit files under `./superset/`. Use them only as references and document required live dashboard changes elsewhere.
 - `2026-10-06` - Feedback log ordering: always keep dated entries in ascending chronological order, oldest first and newest last. Append entries for the same date after existing entries for that date.
-- `2026-10-06` - Full-suite execution: ask the user to run the full suite instead of running or delegating it, including during PR delivery, to avoid unnecessary token costs.
+- `2026-10-06` - Full-suite execution: ask the user to run the full suite instead of running or delegating it, including during PR delivery, to avoid unnecessary token costs. Superseded by the 2026-11-19 edwh MCP test entry below.
 - `2026-10-08` - Admin tile ordering and icons: use an icon class backed by the SVG icon set. The original instruction to append tiles is superseded by the 2026-11-02 ordering guidance below.
 - `2026-10-08` - Explicit ORM registration: never call `db.define` in a loop; define each table explicitly so its registration remains visible and independently configurable.
 - `2026-10-29` - SQL parameterization clarification: parameterized t-strings, when supported, and named placeholders provide the same value-binding safety. Preserve existing safe SQL syntax rather than converting between them for style alone.
@@ -125,3 +138,6 @@ Entries:
 - `2026-11-02` - Explicit redirect returns: use `return redirect(...)` in controllers and helpers to make it clear that the function ends at the redirect; apply this consistently when editing existing code.
 - `2026-11-05` - Dictionary merging: prefer `dict1 | dict2` over `{**dict1, **dict2}` when combining dictionaries.
 - `2026-11-10` - Standalone migration-manager versions: a new `*_V<n>` manager subclasses `ViewMigrationManager` directly with its own `up()` and `down()`, never an earlier version of itself. Point `replaces` at the previous version so it is deactivated.
+- `2026-11-19` - Tests via edwh MCP only: the earlier "do not run tests" rules predate the edwh MCP server. Agents may run tests, but only through its `test` tool, which runs them in the project venv and returns a compact result; never run `pytest` or edwh test tasks by hand.
+- `2026-11-26` - Typing import convention: always use `import typing as t` and `t.X`, never `from typing import ...`. The rule was implicit until now; it is documented under the Python syntax guideline and enforced by ruff `ICN`. The same applies to `datetime as dt` and `dataclasses as dc`.
+- `2026-11-30` - Coverage reporting: report only the total combined coverage produced by the edwh `test` run (the `combined … %` line and "Coverage threshold met" in its `log_path`). Never hand-calculate coverage or report per-suite coverage unless the user explicitly asks for it.

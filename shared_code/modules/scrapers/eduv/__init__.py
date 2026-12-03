@@ -10,16 +10,20 @@ from pydantic import BaseModel, Field, PrivateAttr, ValidationError
 from pydantic.fields import FieldInfo
 from yayarl import URL
 
+from shared_code.data_model.constants import ProductPriceTier, ProductTieredPricing
 from shared_code.infra.http import fetch_json_payload
 from shared_code.modules.scrapers.abs import AbstractImporter
 from shared_code.modules.scrapers.eduv.generated import catalogue_v1_1_0, catalogue_v2_0_0
 from shared_code.modules.scrapers.errors import ImportErrorCode, ImportWarningCode
 from shared_code.modules.scrapers.types import ImportMethod, ImportProduct, JsonObject
+from shared_code.services.eduv import CATALOGUE_SCOPE, EduVTokenError, EduVTokenProvider, require_https
 from shared_code.util import olid
 from shared_code.util.lists import uniq
+from shared_code.util.time import display_today
 
 type EduVProductModel = catalogue_v1_1_0.Product | catalogue_v2_0_0.Product
 type EduVProductID = catalogue_v1_1_0.ProductID | catalogue_v2_0_0.ProductID
+type EduVPriceItem = catalogue_v1_1_0.PriceItem | catalogue_v2_0_0.PriceItem
 
 EduVFileVersion = t.Literal["v1", "v2"]
 
@@ -41,9 +45,22 @@ CATALOG_LEVELS = frozenset(("pro", "vmbo-bb", "vmbo-kb", "vmbo-gl", "vmbo-tl", "
 MAX_EDUV_PRODUCT_PAGES = 10_000
 
 
-def fetch_eduv_product_page(url: URL, timeout_seconds: float = 30.0) -> list[t.Any]:
+def normalize_publisher_name(publisher: str) -> str:
+    """Return a publisher name that ignores case and extra whitespace, but not missing spaces.
+
+    Feeds spell the same publisher differently, for example `ThiemeMeulenhoff`
+    against a configured `Thiememeulenhoff`, so names are compared in this form.
+    """
+    return " ".join(publisher.split()).casefold()
+
+
+def fetch_eduv_product_page(
+    url: URL,
+    timeout_seconds: float = 30.0,
+    headers: dict[str, str] | None = None,
+) -> list[t.Any]:
     """Fetch one Edu-V page containing a product list or a products envelope."""
-    payload = fetch_json_payload(url, timeout=timeout_seconds)
+    payload = fetch_json_payload(url, timeout=timeout_seconds, headers=headers)
     if isinstance(payload, dict):
         if "products" not in payload:
             raise ValueError(
@@ -53,6 +70,11 @@ def fetch_eduv_product_page(url: URL, timeout_seconds: float = 30.0) -> list[t.A
     if not isinstance(payload, list):
         raise ValueError(f"Edu-V products endpoint must return a JSON list, got {type(payload).__name__}")
     return payload
+
+
+def default_request_headers() -> None:
+    """Send no extra headers, so `fetch_json_payload` uses its JSON default."""
+    return None
 
 
 def _collect_product_objects(
@@ -77,11 +99,15 @@ def fetch_eduv_products(
     page_size: int = 100,
     on_page: t.Callable[[int, int, int], None] | None = None,
     on_invalid_row: t.Callable[[int, t.Any], None] | None = None,
+    request_headers: t.Callable[[], dict[str, str] | None] = default_request_headers,
 ) -> list[JsonObject]:
-    """Fetch all product rows from an Edu-V endpoint."""
+    """Fetch all product rows from an Edu-V endpoint.
+
+    `request_headers` is called before every page, so a bearer token can be renewed during a long paginated import.
+    """
     if not uses_pagination:
         return _collect_product_objects(
-            fetch_eduv_product_page(url, timeout_seconds=timeout_seconds), 0, on_invalid_row
+            fetch_eduv_product_page(url, timeout_seconds=timeout_seconds, headers=request_headers()), 0, on_invalid_row
         )
 
     rows: list[JsonObject] = []
@@ -91,6 +117,7 @@ def fetch_eduv_products(
     while page_rows := fetch_eduv_product_page(
         url.update_query(start=start, limit=page_size),
         timeout_seconds=timeout_seconds,
+        headers=request_headers(),
     ):
         if page_number >= MAX_EDUV_PRODUCT_PAGES:
             raise ValueError(f"Edu-V feed exceeded the limit of {MAX_EDUV_PRODUCT_PAGES} pages")
@@ -167,11 +194,15 @@ type TrackedEduVProduct = TrackedEduVProductV1_1 | TrackedEduVProductV2_0
 class BaseEduVImporter(AbstractImporter, abc.ABC):
     """Shared Edu-V importer helpers for version-specific catalogue payloads."""
 
+    eduv_tokens: EduVTokenProvider
+
     base_url: str  # e.g. https://app.cumulus.co/api/edu-v/v1/ or
     # https://catalogus.edu-v.kennisnet.nl/v1/products?start=0&limit=100 with filter[publisher=Cumulus]
     supplier_gid: str | None = None
     endpoint_publisher: str | None = None
     endpoint_uses_pagination = False
+    endpoint_token_url: str | None = None  # set when the supplier requires an Edu-V access token
+    endpoint_client_id: str | None = None  # registered for us by that supplier's authorization server
     products_endpoint = "products"
     pagination_page_size = 100
     timeout_seconds = 30.0
@@ -186,6 +217,8 @@ class BaseEduVImporter(AbstractImporter, abc.ABC):
         supplier_gid: str | None = None,
         endpoint_publisher: str | None = None,
         endpoint_uses_pagination: bool = False,
+        endpoint_token_url: str | None = None,
+        endpoint_client_id: str | None = None,
         **_: t.Any,
     ) -> None:
         """Store connection settings for the Edu-V API."""
@@ -198,6 +231,10 @@ class BaseEduVImporter(AbstractImporter, abc.ABC):
         if endpoint_publisher:
             self.endpoint_publisher = endpoint_publisher.strip()
         self.endpoint_uses_pagination = endpoint_uses_pagination
+        if endpoint_token_url:
+            self.endpoint_token_url = endpoint_token_url.strip()
+        if endpoint_client_id:
+            self.endpoint_client_id = endpoint_client_id.strip()
 
         self.warn_if_endpoint_version_is_newer()
 
@@ -228,8 +265,13 @@ class BaseEduVImporter(AbstractImporter, abc.ABC):
             uses_pagination=self.endpoint_uses_pagination,
             timeout_seconds=self.timeout_seconds,
             page_size=self.pagination_page_size,
+            on_page=lambda page_number, page_rows, total_rows: self.report(
+                f"Fetched page {page_number} ({page_rows} rows, {total_rows} total)"
+            ),
             on_invalid_row=self._warn_nonobject_product_row,
+            request_headers=self._request_headers,
         )
+        self.report(f"Fetched {len(rows)} products from {url}")
 
         if self.endpoint_publisher:
             for index, row in enumerate(rows, start=1):
@@ -245,6 +287,20 @@ class BaseEduVImporter(AbstractImporter, abc.ABC):
         self._products_cache = rows
         return rows
 
+    def _request_headers(self) -> dict[str, str] | None:
+        """Add an Edu-V bearer token when the supplier's endpoint requires one."""
+        if not self.endpoint_token_url:
+            return None
+        if not self.endpoint_client_id:
+            raise EduVTokenError("Supplier has an Edu-V token URL but no Edu-V client id configured")
+
+        # the bearer token goes along with every product request, so the endpoint must be encrypted too
+        require_https(str(self.base_url), "Edu-V endpoint URL")
+        require_https(self.endpoint_token_url, "Edu-V token URL")
+
+        token = self.eduv_tokens.access_token(self.endpoint_token_url, self.endpoint_client_id, CATALOGUE_SCOPE)
+        return {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+
     def _warn_nonobject_product_row(self, index: int, row: t.Any) -> None:
         self._warn_import(
             warning_code=ImportWarningCode.EDUV_PRODUCT_ROW_SKIPPED,
@@ -256,7 +312,7 @@ class BaseEduVImporter(AbstractImporter, abc.ABC):
         publisher = row.get("publisher")
         if not isinstance(publisher, str) or self.endpoint_publisher is None:
             return False
-        return publisher.strip() == self.endpoint_publisher
+        return normalize_publisher_name(publisher) == normalize_publisher_name(self.endpoint_publisher)
 
     def _validate_products_payload[M: EduVProductModel](
         self,
@@ -344,7 +400,7 @@ class BaseEduVImporter(AbstractImporter, abc.ABC):
             )
             if self._looks_like_isbn(product_id):
                 product_data["isbn"] = product_id
-        product_data["_source_row"] = t.cast(dict[str, object], invalid["_row"])
+        product_data["_source_row"] = invalid["_row"]
         product_data["_source_row_index"] = invalid["_index"]
         product_data["_source_row_validation_errors"] = invalid["_validation_errors"]
         return product_data
@@ -394,6 +450,8 @@ class BaseEduVImporter(AbstractImporter, abc.ABC):
                 "image_url": self._extract_image_url(product),
                 "description": product.long_description or product.short_description or None,
                 "recommended_price": self._extract_recommended_price(product),
+                "recommended_price_excl": self._extract_recommended_price_excl(product),
+                "tiered_pricing": self._extract_tiered_pricing(product),
                 "license_duration": self._extract_license_duration(product),
                 "more_information": product.default_access_url or product.trial_access_url,
                 "demo_environment_link": product.trial_access_url,
@@ -529,14 +587,55 @@ class BaseEduVImporter(AbstractImporter, abc.ABC):
             return media.product_image_urls[0].url
         return None
 
-    def _extract_recommended_price(self, product: EduVProductModel) -> float | None:
-        prices = product.price or []
-        today = dt.date.today()
+    @staticmethod
+    def _select_price(product: EduVProductModel) -> EduVPriceItem | None:
+        """Pick the latest price that is already valid, or else the first upcoming price."""
+        prices: list[EduVPriceItem] = list(product.price or [])
+        today = display_today()
+
         current = [price for price in prices if price.valid_from <= today]
         if current:
-            return max(current, key=lambda price: price.valid_from).price_incl
+            latest: EduVPriceItem = max(current, key=lambda price: price.valid_from)
+            return latest
+
         future = [price for price in prices if price.valid_from > today]
-        return min(future, key=lambda price: price.valid_from).price_incl if future else None
+        if not future:
+            return None
+
+        upcoming: EduVPriceItem = min(future, key=lambda price: price.valid_from)
+        return upcoming
+
+    def _extract_recommended_price(self, product: EduVProductModel) -> float | None:
+        price = self._select_price(product)
+        return price.price_incl if price else None
+
+    def _extract_recommended_price_excl(self, product: EduVProductModel) -> float | None:
+        price = self._select_price(product)
+        return price.price_excl if price else None
+
+    def _extract_tiered_pricing(self, product: EduVProductModel) -> ProductTieredPricing | None:
+        """Return the price tiers of the selected price; Edu-V v1 has no tiers."""
+        price = self._select_price(product)
+        if not isinstance(price, catalogue_v2_0_0.PriceItem):
+            return None
+
+        tier_entries: list[catalogue_v2_0_0.SchoolSizePrice] | list[catalogue_v2_0_0.TierPrice]
+        if price.price_type == catalogue_v2_0_0.PriceType.school_size:
+            tier_entries = price.school_size_pricing or []
+        elif price.price_type == catalogue_v2_0_0.PriceType.tier:
+            tier_entries = price.tier_pricing or []
+        else:
+            return None
+
+        tiers: list[ProductPriceTier] = [
+            {"qty": entry.qty, "price_excl": entry.price_excl, "price_incl": entry.price_incl}
+            for entry in tier_entries
+            if entry.qty is not None
+        ]
+        if not tiers:
+            return None
+
+        return {"price_type": price.price_type.value, "tiers": sorted(tiers, key=lambda tier: tier["qty"])}
 
     def _extract_license_duration(self, product: EduVProductModel) -> str | None:
         if product.license_period:
@@ -696,12 +795,18 @@ class EduVImporterV1(BaseEduVImporter):
         base_url: str,
         supplier_gid: str | None = None,
         endpoint_publisher: str | None = None,
+        endpoint_uses_pagination: bool = False,
+        endpoint_token_url: str | None = None,
+        endpoint_client_id: str | None = None,
     ) -> t.Self:
         """Build the v1 importer from its configured endpoint."""
         return cls(
             base_url=base_url,
             supplier_gid=supplier_gid,
             endpoint_publisher=endpoint_publisher,
+            endpoint_uses_pagination=endpoint_uses_pagination,
+            endpoint_token_url=endpoint_token_url,
+            endpoint_client_id=endpoint_client_id,
         )
 
     def __init__(
@@ -741,12 +846,18 @@ class EduVImporterV2(BaseEduVImporter):
         base_url: str,
         supplier_gid: str | None = None,
         endpoint_publisher: str | None = None,
+        endpoint_uses_pagination: bool = False,
+        endpoint_token_url: str | None = None,
+        endpoint_client_id: str | None = None,
     ) -> t.Self:
         """Build the v2 importer from its configured endpoint."""
         return cls(
             base_url=base_url,
             supplier_gid=supplier_gid,
             endpoint_publisher=endpoint_publisher,
+            endpoint_uses_pagination=endpoint_uses_pagination,
+            endpoint_token_url=endpoint_token_url,
+            endpoint_client_id=endpoint_client_id,
         )
 
     def __init__(
@@ -785,12 +896,18 @@ class EduVImporter(BaseEduVImporter):
         base_url: str,
         supplier_gid: str | None = None,
         endpoint_publisher: str | None = None,
+        endpoint_uses_pagination: bool = False,
+        endpoint_token_url: str | None = None,
+        endpoint_client_id: str | None = None,
     ) -> BaseEduVImporter:
         """Build the version-matched importer from its configured endpoint."""
         return cls(
             base_url=base_url,
             supplier_gid=supplier_gid,
             endpoint_publisher=endpoint_publisher,
+            endpoint_uses_pagination=endpoint_uses_pagination,
+            endpoint_token_url=endpoint_token_url,
+            endpoint_client_id=endpoint_client_id,
         )
 
     def __new__(

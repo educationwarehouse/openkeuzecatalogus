@@ -31,6 +31,7 @@ from shared_code.migrations.migration_support import (
     TaggedModelWithPrio_V1,
     VisionModelWithPrio_V1,
     VisionThemeDefinitionModelWithPrio_V1,
+    convert_bar_list_column_to_text_array_v1,
     convert_to_effdt_v1,
     no_triggers,
     rebuild_all_materialized_tables_v1,
@@ -48,11 +49,15 @@ from shared_code.migrations.migration_support.catalog_search_settings import (
 )
 from shared_code.migrations.migration_support.importer_run import (
     EduVDashboardReportV1,
+    EduVDashboardReportV2,
     ImporterRunNonImportedProductsReportV1,
 )
 from shared_code.migrations.migration_support.importer_run_warnings import ImporterRunWarningReport_V1
 from shared_code.migrations.migration_support.location_product_usage_report import LocationProductUsageReport_V1
-from shared_code.migrations.migration_support.olid import backfill_collision_resistant_olids_v1
+from shared_code.migrations.migration_support.olid import (
+    backfill_collision_resistant_olids_v1,
+    replace_isbn_supplier_olids_v1,
+)
 from shared_code.migrations.migration_support.organisation import (
     backfill_organisation_rbac_identities_v1,
     backfill_organisation_rbac_permissions_v1,
@@ -66,14 +71,17 @@ from shared_code.migrations.migration_support.school_data_quality_reports import
     SchoolsWithoutHomepageUrlReport_V1,
     SchoolsWithoutHomepageUrlReport_V1b,
 )
-from shared_code.migrations.migration_support.school_subject import seed_school_subjects_2026_2027_v1
+from shared_code.migrations.migration_support.school_subject import (
+    seed_school_subjects_2026_2027_v1,
+)
 from shared_code.migrations.migration_support.seeding import import_seed_relationships_v1, import_seed_table_v1
 from shared_code.modules.faq import parse_faq_seed
 from shared_code.util.email import email_domain_sql_v1
+from shared_code.util.env.state_of_development import StateOfDevelopment
 from shared_code.util.olid import generate, generate_supplier_olid
 from shared_code.util.strings import text_block
 
-state_of_development = os.getenv("STATE_OF_DEVELOPMENT", "ONT").upper()
+state_of_development = StateOfDevelopment.from_environ(default=StateOfDevelopment.ONT).name
 seed_catalog_configuration = os.getenv("MIGRATE_SEED_CATALOG_CONFIGURATION", "").strip() == "1"
 CACHE_USES_POSTGRES = "postgres" in {name.strip().lower() for name in os.getenv("CACHE_BACKEND", "").split(",")}
 
@@ -2293,6 +2301,18 @@ def add_catalog_search_recommendation_context_20261005_002(db: TypeDAL) -> bool:
     return True
 
 
+@migration()
+def add_supplier_endpoint_token_url_20261015_001(db: TypeDAL) -> bool:
+    """Add the optional Edu-V token URL for supplier endpoints that require an access token."""
+    with SupplierModelWithPrio_V1(db):
+        db.executesql("""
+        ALTER TABLE supplier_ed
+            ADD COLUMN endpoint_token_url varchar(512);
+        """)
+    db.commit()
+    return True
+
+
 @migration(requires=add_supplier_endpoint_pagination_20260828_001)
 def add_supplier_catalogue_participation_20261102_001(db: TypeDAL) -> bool:
     """Store catalogue participation separately from vision and live availability."""
@@ -2552,6 +2572,329 @@ def add_methods_faq_question_20261110_002(db: TypeDAL) -> bool:
             "section_gid": section_gid,
         },
     )
+
+    db.commit()
+    return True
+
+
+@migration()
+def create_incremental_model_sync_20261113_001(db: TypeDAL) -> bool:
+    """Sync a model table by changed rows so runtime rebuilds never block readers.
+
+    `rebuild_<table>_model()` truncates its model, which takes an ACCESS EXCLUSIVE
+    lock until the importer commits and deadlocks with requests that read several
+    models. This function only deletes rows whose effective-dated version is no
+    longer active and inserts the active versions that are missing, so concurrent
+    readers keep seeing the committed rows. Model rows keep the `id` of their `_ed`
+    row, which is insert-only at runtime, so comparing ids finds every change.
+
+    Serialize model writers before snapshotting active versions, allowing readers.
+    """
+    db.executesql("""
+    CREATE OR REPLACE FUNCTION sync_effdt_model_rows(effdt_table text)
+    RETURNS void AS $$
+    DECLARE
+        model_table text := effdt_table || '_model';
+        active_function text := 'get_active_' || effdt_table;
+    BEGIN
+        -- Wait for existing model writers before taking the active-row snapshot.
+        -- Hold off new writers until commit, while allowing ordinary SELECTs.
+        EXECUTE format('LOCK TABLE %I IN SHARE ROW EXCLUSIVE MODE', model_table);
+
+        -- Evaluate the active versions once, so both statements use the same snapshot.
+        EXECUTE format(
+            'CREATE TEMP TABLE active_model_rows ON COMMIT DROP AS SELECT * FROM %I()',
+            active_function
+        );
+
+        EXECUTE format(
+            'DELETE FROM %I model_row
+             WHERE NOT EXISTS (SELECT 1 FROM active_model_rows active_row WHERE active_row.id = model_row.id)',
+            model_table
+        );
+
+        EXECUTE format(
+            'INSERT INTO %I
+             SELECT active_row.* FROM active_model_rows active_row
+             WHERE NOT EXISTS (SELECT 1 FROM %I model_row WHERE model_row.id = active_row.id)',
+            model_table,
+            model_table
+        );
+
+        DROP TABLE active_model_rows;
+    END;
+    $$ LANGUAGE plpgsql;
+    """)
+    db.commit()
+    return True
+
+
+@migration(requires=backfill_collision_resistant_olids_20261005_001)
+def replace_isbn_supplier_olids_20261113_002(db: TypeDAL) -> bool:
+    """Give suppliers whose UUID-derived OLID was misread as an ISBN their unregistered OLID."""
+    # Only suppliers need correcting. On the production data (checked 2026-11-13), no vision referenced
+    # an affected supplier OLID, and every product or current method ISBN OLID came from a real ISBN key,
+    # which the stricter generator still maps to the same OLID.
+    replace_isbn_supplier_olids_v1(db)
+    db.commit()
+    return True
+
+
+@migration()
+def add_product_tiered_pricing_20261110_001(db: TypeDAL) -> bool:
+    """Store the base price excluding VAT and Edu-V price tiers on products."""
+    with ProductModelWithPrio_V1(db):
+        db.executesql("""
+        ALTER TABLE product_ed
+            ADD COLUMN recommended_price_excl numeric(10, 2),
+            ADD COLUMN tiered_pricing json;
+        """)
+
+    db.commit()
+    return True
+
+
+@migration()
+def index_audit_evidence_text_20261117_001(db: TypeDAL) -> bool:
+    """Index literal substring searches across audit evidence, including actions and users."""
+    db.executesql("""
+        CREATE INDEX idx_evidence_source_text_trgm
+            ON evidence USING gin ((source::text) gin_trgm_ops);
+    """)
+    db.commit()
+    return True
+
+
+@migration()
+def create_tracked_links_20261123_001(db: TypeDAL) -> bool:
+    """Create outbound links with their own gid and the anonymous clicks on them.
+
+    A link belongs either to a catalogue record field (entity_kind, entity_gid, field_name)
+    or to a named site location (name). A changed URL gets a new link, so earlier clicks
+    stay attributed to the URL the visitor actually opened.
+    """
+    db.executesql("""
+        CREATE TABLE tracked_link (
+            id          serial PRIMARY KEY,
+            gid         uuid        NOT NULL DEFAULT uuidv4() UNIQUE,
+            url         text        NOT NULL,
+            entity_kind varchar(20) CHECK (entity_kind IN ('product', 'method', 'supplier')),
+            entity_gid  uuid,
+            field_name  varchar(80),
+            name        varchar(120),
+            created_at  timestamp   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT tracked_link_one_target CHECK (
+                (name IS NULL AND entity_kind IS NOT NULL AND entity_gid IS NOT NULL AND field_name IS NOT NULL)
+                OR (name IS NOT NULL AND entity_kind IS NULL AND entity_gid IS NULL AND field_name IS NULL)
+            )
+        );
+
+        CREATE UNIQUE INDEX tracked_link_catalog_target_unique
+            ON tracked_link (entity_kind, entity_gid, field_name, md5(url))
+            WHERE name IS NULL;
+        CREATE UNIQUE INDEX tracked_link_site_target_unique
+            ON tracked_link (name, md5(url))
+            WHERE name IS NOT NULL;
+
+        CREATE TABLE tracked_link_click (
+            id         serial PRIMARY KEY,
+            gid        uuid        NOT NULL DEFAULT uuidv4() UNIQUE,
+            link_gid   uuid        NOT NULL REFERENCES tracked_link (gid),
+            clicked_at timestamp   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            placement  varchar(40),
+            fallback   boolean     NOT NULL DEFAULT FALSE
+        );
+
+        CREATE INDEX idx_tracked_link_click_link_clicked_at ON tracked_link_click (link_gid, clicked_at);
+        CREATE INDEX idx_tracked_link_click_clicked_at ON tracked_link_click (clicked_at);
+    """)
+    db.commit()
+    return True
+
+
+@migration()
+def create_supplier_participation_20261116_001(db: TypeDAL) -> bool:
+    """Add a table for the catalogue participation columns that supplier_ed doesn't store."""
+    # No foreign key: supplier_ed is effective-dated, so its gid is not unique.
+    db.executesql("""
+        CREATE TABLE supplier_participation (
+            id                  serial PRIMARY KEY,
+            gid                 uuid         NOT NULL DEFAULT uuidv4() UNIQUE,
+            created_at          timestamp    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at          timestamp    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            supplier_gid        uuid         NOT NULL UNIQUE,
+            official_name       varchar(255) NOT NULL DEFAULT '',
+            edu_v_names         text[]       NOT NULL DEFAULT '{}',
+            delivery_route      varchar(255) NOT NULL DEFAULT '',
+            expected_visibility varchar(255) NOT NULL DEFAULT '',
+            leading_source      varchar(255) NOT NULL DEFAULT '',
+            imported_by         varchar(255) NOT NULL DEFAULT ''
+        );
+    """)
+    db.commit()
+    return True
+
+
+@migration(requires=enable_pg_trgm_and_unaccent_20060000_001)
+def create_normalized_name_function_20261119_001(db: TypeDAL) -> bool:
+    """Add `normalized_name_v1(text)`, the SQL counterpart of `normalized_supplier_name`.
+
+    It drops case, accents, spaces and punctuation, so views can match names the way the
+    importer does. It is used by views, so create a `_v2` instead of changing it.
+    """
+    db.executesql("""
+    CREATE FUNCTION normalized_name_v1(value text) RETURNS text AS
+    $$
+    SELECT regexp_replace(lower(unaccent(value)), '[^[:alnum:]]', '', 'g');
+    $$ LANGUAGE sql STABLE STRICT PARALLEL SAFE;
+    """)
+    db.commit()
+    return True
+
+
+@migration(
+    requires=[
+        create_edu_v_dashboard_v1_20260930_001,
+        create_supplier_participation_20261116_001,
+        create_normalized_name_function_20261119_001,
+    ]
+)
+def fix_edu_v_dashboard_catalogue_status_20261116_002(db: TypeDAL) -> bool:
+    """Give products without availability a catalogue status and name error rows after their supplier."""
+    with EduVDashboardReportV2(db):
+        "recreate the dashboard view"
+
+    db.commit()
+    return True
+
+
+@migration(requires=seed_school_subjects_2026_2027_20261102_002)
+def convert_school_subject_aliases_to_array_20261116_003(db: TypeDAL) -> bool:
+    """Store school subject aliases as a native text array instead of `|a|b|` text."""
+    # The seed migration writes bar-encoded text, so it has to run before this conversion.
+    with SchoolSubjectModelWithPrio_V1(db):
+        convert_bar_list_column_to_text_array_v1(db, "school_subject_ed", "aliases")
+
+    db.commit()
+    return True
+
+
+@migration(
+    requires=[
+        seed_data_from_old_server_json_20260526_001,
+        seed_organisation_data_from_old_server_json_20260622_003,
+        convert_supplier_email_domain_to_email_domains_20260623_002,
+        add_vestigingscode_to_school_data_quality_reports_20260716_002,
+    ]
+)
+def convert_email_domains_to_arrays_20261116_004(db: TypeDAL) -> bool:
+    """Store supplier and organisation email domains as native text arrays instead of `|a|b|` text."""
+    # Rebuilding the organisation model also swaps the email-domain report for its array version.
+    with SupplierModelWithPrio_V1(db), OrganisationModelWithPrio_V1(db):
+        convert_bar_list_column_to_text_array_v1(db, "supplier_ed", "email_domains")
+        convert_bar_list_column_to_text_array_v1(db, "organisation_ed", "email_domains")
+
+    db.commit()
+    return True
+
+
+@migration(requires=setup_organisation_rbac_groups_20260622_002)
+def setup_acceptance_rbac_group_20261130_001(db: TypeDAL) -> bool:
+    """Add the role that grants access to a members-only site without granting data rights."""
+    from edwh_auth_rbac import AuthRbac
+
+    rbac = AuthRbac(db)
+    rbac.define_model(allowed_types=["user", "group"], redefine=True, migrate=False)
+
+    users = rbac.add_group("users@internal", "Users", [], allow_existing=True)
+    rbac.add_group("acceptance@internal", "Acceptatietesters", [users], allow_existing=True)
+
+    db.commit()
+    return True
+
+
+@migration(requires=add_supplier_endpoint_token_url_20261015_001)
+def add_supplier_endpoint_client_id_20261124_001(db: TypeDAL) -> bool:
+    """Add the Edu-V client id that each supplier's authorization server registered for us."""
+    with SupplierModelWithPrio_V1(db):
+        db.executesql("""
+        ALTER TABLE supplier_ed
+            ADD COLUMN endpoint_client_id varchar(512);
+        """)
+    db.commit()
+    return True
+
+
+@migration(
+    requires=[
+        create_utcnow_helper_20060000_001,
+        create_product_ed_20260519_001,
+        create_supplier_ed_20260521_001,
+        create_method_ed_20260521_001,
+        create_vision_ed_20260525_001,
+        create_tagged_ed_20260622_001,
+        create_organisation_ed_20260622_001,
+        create_importer_run_reporting_tables_20260622_004,
+        create_decision_process_tables_20260803_001,
+        create_effective_dated_decision_teams_20260818_002,
+        create_effective_dated_decision_process_notes_20260818_003,
+        create_vision_theme_definitions_20260824_002,
+        create_effective_dated_dynamic_filters_20260831_001,
+        create_importer_run_event_20260907_001,
+        create_catalog_favorites_20260922_001,
+        create_catalogus_setting_20261005_001,
+        create_faq_tables_20261012_001,
+        create_school_subject_ed_20261102_001,
+        create_supplier_participation_20261116_001,
+        create_tracked_links_20261123_001,
+    ]
+)
+def use_utc_timestamp_defaults_20261201_001(db: TypeDAL) -> bool:
+    """Fill timestamp columns from the UTC clock instead of the session timezone.
+
+    `CURRENT_TIMESTAMP` on a `timestamp` column stores the time in the session timezone,
+    which only happens to be UTC; `utcnow()` always stores UTC. Existing rows are unchanged.
+    """
+    tables_with_created_and_updated_at = (
+        "product_ed",
+        "supplier_ed",
+        "method_ed",
+        "vision_ed",
+        "tagged_ed",
+        "organisation_ed",
+        "importer_run",
+        "importer_run_event",
+        "decision_team_ed",
+        "decision_process",
+        "decision_process_note_ed",
+        "decision_material_selection",
+        "decision_pros_and_cons",
+        "decision_theme_vision",
+        "vision_theme_definition_ed",
+        "dynamic_filter_ed",
+        "dynamic_sort_ed",
+        "search_rank_weight_ed",
+        "catalog_favorite_ed",
+        "catalogus_setting",
+        "faq_section",
+        "faq_question",
+        "school_subject_ed",
+        "supplier_participation",
+    )
+
+    for table in tables_with_created_and_updated_at:
+        db.executesql(f"""
+            ALTER TABLE {table}
+                ALTER COLUMN created_at SET DEFAULT utcnow(),
+                ALTER COLUMN updated_at SET DEFAULT utcnow();
+        """)
+
+    db.executesql("""
+        ALTER TABLE tracked_link
+            ALTER COLUMN created_at SET DEFAULT utcnow();
+        ALTER TABLE tracked_link_click
+            ALTER COLUMN clicked_at SET DEFAULT utcnow();
+    """)
 
     db.commit()
     return True

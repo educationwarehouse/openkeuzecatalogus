@@ -6,6 +6,7 @@ import typing as t
 
 from typedal.types import Permissions
 
+from shared_code.data_model.fields import install_postgres_array_dialect
 from shared_code.data_model.mixins.effdt import setup_record_operators
 from shared_code.data_model.tables import (
     AuthUser,
@@ -44,6 +45,7 @@ from shared_code.data_model.tables import (
     Product,
     ProductEd,
     RecursiveMembers,
+    RecursiveMemberships,
     SchoolSubject,
     SchoolSubjectEd,
     SearchRankWeight,
@@ -52,9 +54,12 @@ from shared_code.data_model.tables import (
     StaticContent,
     Supplier,
     SupplierEd,
+    SupplierParticipation,
     Tagged,
     TaggedEd,
     TimelineEvent,
+    TrackedLink,
+    TrackedLinkClick,
     Vision,
     VisionEd,
     VisionThemeDefinition,
@@ -84,6 +89,8 @@ PERMISSION_MODEL_VIEW: Permissions = {
 def define_tables(db: DatabaseContext, caching: CacheService | None = None) -> DatabaseContext:
     """Define shared data-model tables in the provided database."""
     from shared_code.services.caching.writes import install_write_invalidation
+
+    install_postgres_array_dialect(db)
 
     db.define(
         AuthUser,
@@ -227,6 +234,24 @@ def define_tables(db: DatabaseContext, caching: CacheService | None = None) -> D
         migrate=False,
     )
     db.define(
+        TrackedLink,
+        rname="tracked_link",
+        format="%(url)s",
+        singular="Gevolgde link",
+        plural="Gevolgde links",
+        redefine=True,
+        migrate=False,
+    )
+    db.define(
+        TrackedLinkClick,
+        rname="tracked_link_click",
+        format="%(link_gid)s",
+        singular="Klik op link",
+        plural="Klikken op links",
+        redefine=True,
+        migrate=False,
+    )
+    db.define(
         FaqSection,
         rname="faq_section",
         format="%(title)s",
@@ -303,6 +328,15 @@ def define_tables(db: DatabaseContext, caching: CacheService | None = None) -> D
         format="%(name)s",
         singular="SupplierEd",
         plural="SupplierEds",
+        redefine=True,
+        migrate=False,
+    )
+    db.define(
+        SupplierParticipation,
+        rname="supplier_participation",
+        format="%(official_name)s",
+        singular="Catalogusdeelname van aanbieder",
+        plural="Catalogusdeelname van aanbieders",
         redefine=True,
         migrate=False,
     )
@@ -542,6 +576,15 @@ def define_tables(db: DatabaseContext, caching: CacheService | None = None) -> D
         rname="recursive_members",
         singular="Lid",
         plural="Leden",
+        redefine=True,
+        migrate=False,
+        permissions=PERMISSION_READONLY,
+    )
+    db.define(
+        RecursiveMemberships,
+        rname="recursive_memberships",
+        singular="Lidmaatschap",
+        plural="Lidmaatschappen",
         redefine=True,
         migrate=False,
         permissions=PERMISSION_READONLY,

@@ -5,7 +5,16 @@ import typing as t
 from endow import Domain
 from typedal import PaginatedRows, QueryBuilder, TypedRows
 
-from shared_code.data_model import AnyDict, Method, Predicate, Product, ProductEd, Supplier, Tagged
+from shared_code.data_model import (
+    AnyDict,
+    Method,
+    Predicate,
+    Product,
+    ProductEd,
+    Supplier,
+    Tagged,
+    TrackedLinkEntityKind,
+)
 from shared_code.data_model.fields import public_readable_fields, public_readable_values
 from shared_code.data_model.validators.is_uuid import is_uuid
 from shared_code.infra.database.policy import TypeDALPolicyMixin
@@ -24,7 +33,7 @@ if t.TYPE_CHECKING:
 
 
 class ProductBackend(Domain, TypeDALPolicyMixin[Product]):
-    """Product business flows and RBAC orchestration."""
+    """Product operations and RBAC access checks."""
 
     db: DatabaseContext
     auth: AuthContext
@@ -33,6 +42,11 @@ class ProductBackend(Domain, TypeDALPolicyMixin[Product]):
     applog: Applogger
     visions: VisionBackend
     caching: CacheService
+
+    @property
+    def entity_kind(self) -> TrackedLinkEntityKind:
+        """The catalogue kind this domain loads public records for."""
+        return "product"
 
     @staticmethod
     def public_product_base_query() -> QueryBuilder[Product]:
@@ -57,6 +71,10 @@ class ProductBackend(Domain, TypeDALPolicyMixin[Product]):
             )
 
         return builder
+
+    def public_record(self, gid: str) -> Product | None:
+        """Return one product while the public catalogue shows it."""
+        return self.public_product_query(preselect_public=False).where(Product.gid == gid).first()
 
     def public_recommendation_candidates(self) -> QueryBuilder[Product]:
         """Return public products eligible for recommendation, with display relations loaded."""

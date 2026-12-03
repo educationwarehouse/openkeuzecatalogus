@@ -70,3 +70,41 @@ def test_subjects_cannot_be_deleted_from_the_grid(page: Page) -> None:
 
     expect(page.locator(".grid-table tbody tr").first).to_be_visible()
     expect(page.locator(".grid-table .grid-delete-button")).to_have_count(0)
+
+
+def test_aliases_are_created_searched_and_edited_in_the_grid(page: Page) -> None:
+    """Aliases, stored as a native array, survive the grid's list widget, text search and edit form."""
+    email, password = _create_verified_user(page, prefix="subjects-aliases", admin=True)
+    _login_as_user(page, email=email, password=password)
+    suffix = uuid.uuid4().hex[:8]
+    name = f"Playwright vak {suffix}"
+    first_alias = f"Eerste alias {suffix}"
+    second_alias = f"Tweede alias {suffix}"
+
+    page.goto(f"{BASE_URL}/admin/school-subjects/new")
+    page.fill("input[name='name']", name)
+    page.locator("#list-widget-aliases input[name='aliases']").first.fill(first_alias)
+    page.locator("#list-widget-aliases #add-btn").click()
+    page.locator("#list-widget-aliases input[name='aliases']").last.fill(second_alias)
+    page.locator("button[type='submit'], input[type='submit']").first.click()
+
+    page.goto(f"{BASE_URL}/admin/school-subjects/select?q=Tweede alias {suffix}")
+    row = page.locator(".grid-table tr", has_text=name)
+    expect(row).to_have_count(1)
+    expect(row).to_contain_text(f"{first_alias}, {second_alias}")
+
+    row.get_by_role("button", name="Bewerken").first.click()
+    page.wait_for_url("**/admin/school-subjects/edit/**")
+    alias_inputs = page.locator("#list-widget-aliases input[name='aliases']")
+    expect(alias_inputs).to_have_count(2)
+    expect(alias_inputs.first).to_have_value(first_alias)
+    expect(alias_inputs.last).to_have_value(second_alias)
+
+    page.locator("#list-widget-aliases .list-widget-item").last.get_by_role("button", name="-").click()
+    page.locator("button[type='submit'], input[type='submit']").first.click()
+
+    page.goto(f"{BASE_URL}/admin/school-subjects/select?q={name}")
+    row = page.locator(".grid-table tr", has_text=name)
+    expect(row).to_have_count(1)
+    expect(row).to_contain_text(first_alias)
+    expect(row).not_to_contain_text(second_alias)

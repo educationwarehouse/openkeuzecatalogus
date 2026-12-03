@@ -66,7 +66,8 @@ class EddieWidget(Widget):
             inner = SelectWidget()
         elif field.type == "password":
             inner = PasswordWidget()
-        elif str(field.type).startswith("list:"):
+        # not `str(field.type)`: native array types report a `list:` type only through their own `startswith()`
+        elif field.type.startswith("list:"):
             inner = ListWidget()
         else:
             inner = Widget()
@@ -370,11 +371,14 @@ class ReadonlyWidget(EddieWidget):
 def extract_is_in_set_options(
     field: TypedField,
 ) -> dict[str, str] | t.Iterable[str] | None:
-    """Extract option values from an `IS_IN_SET` validator."""
+    """Extract option values from an `IS_IN_SET` validator, resolving a lazy (callable) set."""
     requires = [field.requires] if not isinstance(field.requires, t.Iterable) else field.requires
     for requirement in requires:
         if not isinstance(requirement, IS_IN_SET):
             continue
+
+        if callable(requirement.theset):
+            return requirement.theset()
         return requirement.theset
     return None
 

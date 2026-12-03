@@ -1,11 +1,13 @@
 """Structured data used by the error-ticket service."""
 
 import dataclasses as dc
+import datetime as dt
 import re
 import typing as t
 from urllib.parse import parse_qsl, urlencode
 
 from shared_code.data_model import AnyMapping
+from shared_code.data_model.representers import dutch_date
 
 REDACTED_VALUE = "<redacted>"
 SAFE_REQUEST_HEADERS = frozenset(("accept", "accept-language", "content-type", "host", "user-agent"))
@@ -34,6 +36,15 @@ class MetaInfo:
     hosting_domain: str
     application: str
     project: str
+
+    def display_timestamp(self) -> str:
+        """Return the UTC timestamp in Dutch time, or the raw value when it is not ISO formatted."""
+        try:
+            moment = dt.datetime.fromisoformat(self.timestamp)
+        except ValueError:
+            return self.timestamp
+
+        return dutch_date(moment)
 
 
 @dc.dataclass

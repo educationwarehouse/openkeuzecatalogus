@@ -20,7 +20,7 @@ The `_model` table keeps exactly one currently active row per logical entity `gi
 This gives the project both:
 
 - history and sync traceability in `_ed`
-- simple "current truth" reads from `_model`
+- reads of current records from `_model`
 
 ## `_ed` Table Semantics
 

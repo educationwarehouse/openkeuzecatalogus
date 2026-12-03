@@ -9,6 +9,7 @@ from edwh_migrate import ViewMigrationManager
 from typedal import TypeDAL
 
 from shared_code.data_model import DecisionProcess, DecisionTeamEd, Method, MethodEd, Product, ProductEd, SupplierEd
+from shared_code.infra.database import sync_model
 from shared_code.data_model.mixins.effdt.helpers import (
     ed_restore_by_id,
     model_to_ed,
@@ -337,6 +338,92 @@ def test_no_triggers_requires_targeted_and_global_rebuilds(
     assert method_row.gid == method_gid
     assert method_row.olid == "method-no-triggers-test"
     assert method_row.name == "Method No Triggers Test"
+
+
+def test_sync_model_only_replaces_changed_rows_without_locking_readers(
+    migrated_db_per_file: None,
+    db_per_file: TypeDAL,
+) -> None:
+    """sync_model() should touch only changed rows and never take an ACCESS EXCLUSIVE lock."""
+    assert migrated_db_per_file is None
+
+    supplier_gid = str(uuid.uuid4())
+    method_gid = str(uuid.uuid4())
+    unchanged_gid = str(uuid.uuid4())
+    changed_gid = str(uuid.uuid4())
+    removed_gid = str(uuid.uuid4())
+    first_effdt = dt.datetime(2026, 1, 2, 12, 0, 0)
+    second_effdt = dt.datetime(2026, 1, 3, 12, 0, 0)
+
+    def product_xmin(gid: str) -> str:
+        rows = db_per_file.executesql(
+            "SELECT xmin::text FROM product_model WHERE gid = %(gid)s",
+            placeholders={"gid": gid},
+        )
+        return rows[0][0]
+
+    with no_triggers(db_per_file):
+        MethodEd.insert(
+            gid=method_gid,
+            olid="method-incremental-sync-test",
+            name="Method Incremental Sync Test",
+            available="leverbaar",
+            effdt=first_effdt,
+            supplier_gid=supplier_gid,
+        )
+        for gid, suffix in ((unchanged_gid, "unchanged"), (changed_gid, "changed"), (removed_gid, "removed")):
+            ProductEd.insert(
+                gid=gid,
+                olid=f"product-incremental-sync-{suffix}",
+                name=f"Product {suffix}",
+                available="leverbaar",
+                effdt=first_effdt,
+                method_gid=method_gid,
+                supplier_gid=supplier_gid,
+            )
+        db_per_file.commit()
+
+    sync_model(db_per_file, "product")
+    db_per_file.commit()
+
+    unchanged_xmin = product_xmin(unchanged_gid)
+
+    with no_triggers(db_per_file):
+        ProductEd.insert(
+            gid=changed_gid,
+            olid="product-incremental-sync-changed",
+            name="Product changed again",
+            available="leverbaar",
+            effdt=second_effdt,
+            method_gid=method_gid,
+            supplier_gid=supplier_gid,
+        )
+        ProductEd.insert(
+            gid=removed_gid,
+            olid="product-incremental-sync-removed",
+            name="Product removed",
+            available="leverbaar",
+            effdt=second_effdt,
+            effstatus=False,
+            method_gid=method_gid,
+            supplier_gid=supplier_gid,
+        )
+
+        sync_model(db_per_file, "product")
+
+        exclusive_locks = db_per_file.executesql("""
+            SELECT 1
+            FROM pg_locks
+            WHERE pid = pg_backend_pid()
+              AND relation = 'product_model'::regclass
+              AND mode = 'AccessExclusiveLock'
+        """)
+        db_per_file.commit()
+
+    assert not exclusive_locks
+    assert product_xmin(unchanged_gid) == unchanged_xmin
+    assert Product.where(Product.gid == changed_gid).first_or_fail().name == "Product changed again"
+    assert Product.where(Product.gid == removed_gid).count() == 0
 
 
 def test_effective_dated_helper_functions_use_real_tables(

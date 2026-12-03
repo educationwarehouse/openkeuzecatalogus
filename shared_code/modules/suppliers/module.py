@@ -17,11 +17,14 @@ from shared_code.data_model.tables import (
     SupplierEd,
     Tagged,
     TaggedEd,
+    TrackedLinkEntityKind,
     Vision,
     VisionEd,
 )
 from shared_code.infra.database.policy import TypeDALPolicyMixin
 from shared_code.modules.auth import AuthContext
+from shared_code.modules.methods import MethodBackend
+from shared_code.modules.products import ProductBackend
 from shared_code.modules.suppliers.policy import SupplierPolicy
 from shared_code.util.email import extract_email_domain
 
@@ -30,11 +33,32 @@ if t.TYPE_CHECKING:
 
 
 class SupplierBackend(Domain, TypeDALPolicyMixin[Supplier]):
-    """Supplier business flows and RBAC orchestration."""
+    """Supplier operations and RBAC access checks."""
 
     db: DatabaseContext
     auth: AuthContext
     policy: SupplierPolicy
+
+    @property
+    def entity_kind(self) -> TrackedLinkEntityKind:
+        """The catalogue kind this domain loads public records for."""
+        return "supplier"
+
+    @staticmethod
+    def public_record(gid: str) -> Supplier | None:
+        """Return one supplier while a public product or method shows it.
+
+        Suppliers have no public page of their own; their fields appear on product and method pages.
+        """
+        shown_by_methods = MethodBackend.public_method_query(preselect_public=False).where(Method.supplier_gid == gid)
+        shown_by_products = ProductBackend.public_product_query(preselect_public=False).where(
+            Product.supplier_gid == gid
+        )
+
+        if shown_by_methods.exists() or shown_by_products.exists():
+            return Supplier.where(Supplier.gid == gid).first()
+        else:
+            return None
 
     def _archive_actor(self) -> str:
         if not (self.auth.is_service() or self.auth.is_admin()):
@@ -120,6 +144,15 @@ class SupplierBackend(Domain, TypeDALPolicyMixin[Supplier]):
     def list_my_suppliers(self) -> QueryBuilder[Supplier]:
         """Return suppliers visible to the current actor."""
         return self.request_read()
+
+    def list_my_supplier_versions(self) -> QueryBuilder[SupplierEd]:
+        """Return every version of the suppliers the current actor may update, including archived suppliers.
+
+        Archived suppliers drop out of the current model, so their history can only be found here.
+        """
+        authz = self.policy.request_update_with_deleted().require()
+        builder = SupplierEd.permissions(read=True, insert=False, update=False, delete=False)
+        return authz(builder)
 
     def get_my_supplier(self, supplier_gid: str) -> Supplier | None:
         """Return one supplier after applying the actor's access policy."""

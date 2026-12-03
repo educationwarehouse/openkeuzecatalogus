@@ -1,6 +1,5 @@
 """Guided learning-material decision-process flows."""
 
-import datetime as dt
 import typing as t
 
 from endow import Domain
@@ -31,6 +30,7 @@ from shared_code.data_model.constants import (
 )
 from shared_code.infra.database import advisory_semaphore_context
 from shared_code.infra.database.policy import TypeDALPolicyMixin
+from shared_code.modules.auth.site_access import TEAM_GROUP_SUFFIX
 from shared_code.modules.auth.user_memberships import recursive_member_gids
 from shared_code.modules.decision_processes.policy import DecisionProcessPolicy
 from shared_code.modules.organisations import OrganisationBackend
@@ -41,6 +41,7 @@ from shared_code.services.llm import LLMUnavailableError
 from shared_code.services.llm.limits import validate_user_input
 from shared_code.util.lists import uniq
 from shared_code.util.olid import is_valid_olid
+from shared_code.util.time import display_today
 from shared_code.util.types import MultiValue
 
 from .ai import build_vision_enhancement_request
@@ -193,7 +194,7 @@ class DecisionProcessBackend(Domain, TypeDALPolicyMixin[DecisionProcess]):
         rbac = self.auth.raw_rbac
         team_ctx = self.get_team_context(team.gid)
 
-        rbac.add_group(f"{team.gid}@team", team.name, [], gid=team.gid, allow_existing=True)
+        rbac.add_group(f"{team.gid}{TEAM_GROUP_SUFFIX}", team.name, [], gid=team.gid, allow_existing=True)
         rbac.add_permission(team.gid, team.gid, "*")
         rbac.add_permission(team.gid, team_ctx["school"].gid, "read")
 
@@ -208,7 +209,7 @@ class DecisionProcessBackend(Domain, TypeDALPolicyMixin[DecisionProcess]):
         process = DecisionProcess.insert(
             team_gid=team.gid,
             schoolyear=schoolyear,
-            start_date=dt.date.today(),
+            start_date=display_today(),
             courses=team.courses or [],
             levels=team.levels or [],
             years=team.years or [],

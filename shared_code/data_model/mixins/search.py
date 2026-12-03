@@ -1,10 +1,10 @@
 """Search helpers and mixin utilities for typedal models."""
 
+import dataclasses as dc
 import enum
 import shlex
 import typing as t
 import unicodedata
-from dataclasses import dataclass
 
 from pydal.helpers.classes import SQLCustomType
 from pydal.objects import Expression
@@ -14,6 +14,7 @@ from typedal.mixins import Mixin
 from typedal.tables import TypedTable, _TypedTable
 from typedal.types import OrderBy, Query
 
+from shared_code.data_model.fields.postgres_array import PostgresArrayType
 from shared_code.data_model.validators.is_uuid import is_uuid
 from shared_code.util.time import utcnow
 
@@ -43,7 +44,7 @@ class SearchTermMode(enum.Enum):
     EXCLUDE = "exclude"
 
 
-@dataclass(frozen=True, slots=True)
+@dc.dataclass(frozen=True, slots=True)
 class SearchTerm:
     """A normalized search term together with its include/exclude mode."""
 
@@ -51,16 +52,33 @@ class SearchTerm:
     mode: SearchTermMode = SearchTermMode.INCLUDE
 
 
-@dataclass(frozen=True, slots=True)
+class MatchQuality(enum.IntEnum):
+    """How closely a search term matches a field value, from strongest to weakest."""
+
+    EXACT = 0
+    PREFIX = 1
+    WORD_PREFIX = 2
+    CONTAINS = 3
+
+
+@dc.dataclass(frozen=True, slots=True)
+class FieldRankCondition:
+    """One way a search term can match a field, with its quality and the field's search position."""
+
+    query: Query
+    quality: MatchQuality
+    position: int
+
+
+@dc.dataclass(frozen=True, slots=True)
 class TermSearchResult:
     """Query fragments and ranking metadata for a parsed search term."""
 
     query: Query
-    rank_clauses: list[str]
-    max_rank: int
+    rank_conditions: list[FieldRankCondition]
 
 
-@dataclass(frozen=True, slots=True)
+@dc.dataclass(frozen=True, slots=True)
 class SearchRankRule:
     """One fully configured source of weighted search matches."""
 
@@ -72,7 +90,7 @@ class SearchRankRule:
         return SearchRankGroup(self.conditions_for_part(part))
 
 
-@dataclass(frozen=True, slots=True)
+@dc.dataclass(frozen=True, slots=True)
 class SearchRankCondition:
     """One weighted condition within a ranked field match."""
 
@@ -80,7 +98,7 @@ class SearchRankCondition:
     score: int
 
 
-@dataclass(frozen=True, slots=True)
+@dc.dataclass(frozen=True, slots=True)
 class SearchRankGroup:
     """Conditions for one field, scored only by its strongest matching rule."""
 
@@ -101,6 +119,16 @@ class SearchRankGroup:
         return f"CASE {cases} ELSE 0 END"
 
 
+def exclude_matches(query: Query) -> Query:
+    """Negate a search condition, treating NULL as "no match" so rows with empty fields are kept.
+
+    A plain `NOT` turns `NULL` (e.g. `short_name ILIKE '%term%'` on an empty `short_name`)
+    into `NULL` as well, which would filter out every row with an empty searched field.
+    """
+    assert query.db, "query must have db"
+    return Query(query.db, f"NOT COALESCE(({query}), FALSE)")
+
+
 def basic_search_query(search: str, table: t.Any) -> Query:
     """Build a basic text-search query for a table without specialised search."""
     query = table.id > 0
@@ -111,7 +139,7 @@ def basic_search_query(search: str, table: t.Any) -> Query:
             if field.readable and (condition := search_for_fieldtype(field, term.part, allow_exact_match=False)):
                 term_query |= condition
 
-        query &= ~term_query if term.mode is SearchTermMode.EXCLUDE else term_query
+        query &= exclude_matches(term_query) if term.mode is SearchTermMode.EXCLUDE else term_query
 
     return query
 
@@ -179,6 +207,26 @@ def _search_exact_field(field: Field, search: str, allow_exact_match: bool) -> Q
     return None
 
 
+def _text_match_qualities(field: Field, search: str) -> list[tuple[MatchQuality, Query]]:
+    """Return accent- and case-insensitive conditions for each match quality of a text field."""
+    contains = _search_text_field(field, search)
+
+    db = field.db
+    assert db and db._adapter, "field must have db with an adapter"
+    if db._adapter.dbengine != "postgres":
+        return [(MatchQuality.CONTAINS, contains)]
+
+    value = unaccent(field.cast("text"))
+    literal = escape_sql_like_value(normalize_search_value(search))
+
+    return [
+        (MatchQuality.EXACT, value.ilike(literal, escape="\\")),
+        (MatchQuality.PREFIX, value.ilike(f"{literal}%", escape="\\")),
+        (MatchQuality.WORD_PREFIX, value.ilike(f"% {literal}%", escape="\\")),
+        (MatchQuality.CONTAINS, contains),
+    ]
+
+
 def search_for_fieldtype(field: Field, search: str, allow_exact_match: bool = True) -> Query | None:
     """Build a field-type-specific query condition for a search value."""
     fieldtype = field.type
@@ -188,11 +236,64 @@ def search_for_fieldtype(field: Field, search: str, allow_exact_match: bool = Tr
 
     if fieldtype in ("string", "text"):
         return _search_text_field(field, search)
-    elif isinstance(fieldtype, str) and fieldtype.startswith("list:"):
+    elif isinstance(fieldtype, (str, PostgresArrayType)) and fieldtype.startswith("list:"):
         # manually use like instead of contains for partial matching:
         return field.ilike(f"%{search}%")
     else:
         return _search_exact_field(field, search, allow_exact_match)
+
+
+def field_rank_conditions(field: Field, search: str, position: int) -> list[FieldRankCondition]:
+    """Return the ranked ways a search value can match one field, strongest first.
+
+    Text fields distinguish exact, prefix, word-prefix and contains matches. Identifiers
+    only match exactly and list fields only match partially, so they get a single quality.
+    """
+    if not (condition := search_for_fieldtype(field, search)):
+        return []
+
+    if field.type in ("string", "text"):
+        return [FieldRankCondition(query, quality, position) for quality, query in _text_match_qualities(field, search)]
+    elif str(field.type).startswith("list:"):
+        return [FieldRankCondition(condition, MatchQuality.CONTAINS, position)]
+    else:
+        return [FieldRankCondition(condition, MatchQuality.EXACT, position)]
+
+
+def field_rank_expression(term_conditions: list[list[FieldRankCondition]]) -> str | None:
+    """Return SQL scoring rows by match quality, then search-field position; higher is better.
+
+    Each term scores its best match: a stronger quality always wins, and within one quality
+    an earlier search field wins. With multiple terms, a row is only as relevant as its
+    weakest term, so a row matching every term well beats one matching a single term exactly.
+    Rows whose weakest terms are equal are ordered by the total of all term scores.
+    """
+    term_conditions = [conditions for conditions in term_conditions if conditions]
+    if not term_conditions:
+        return None
+
+    stride = max(condition.position for conditions in term_conditions for condition in conditions) + 1
+    quality_count = len(MatchQuality)
+
+    term_expressions: list[str] = []
+    for conditions in term_conditions:
+        ordered = sorted(conditions, key=lambda condition: (condition.quality, condition.position))
+        cases = " ".join(
+            f"WHEN {condition.query} THEN "
+            f"{(quality_count - condition.quality) * stride + (stride - condition.position)}"
+            for condition in ordered
+        )
+        term_expressions.append(f"CASE {cases} ELSE 0 END")
+
+    if len(term_expressions) == 1:
+        return term_expressions[0]
+
+    # the weakest term decides; the total of all terms only breaks ties between equally weak rows
+    max_term_score = (quality_count + 1) * stride
+    weakest_term_weight = len(term_expressions) * max_term_score + 1
+    weakest_term = f"LEAST({', '.join(term_expressions)})"
+    total = " + ".join(f"({expression})" for expression in term_expressions)
+    return f"{weakest_term} * {weakest_term_weight} + {total}"
 
 
 class SearchMixin(Mixin):
@@ -334,12 +435,11 @@ class SearchMixin(Mixin):
         extra_conditions_fn: t.Callable[[str], t.Iterable[Query]] | None = None,
         include_ranking: bool = False,
     ) -> TermSearchResult:
-        """Build the OR-query and ranking clauses for a single search part."""
+        """Build the OR-query and ranking conditions for a single search part."""
         part_query = cls.id == 0
-        rank_clauses: list[str] = []
-        max_rank = len(search_fields)
+        rank_conditions: list[FieldRankCondition] = []
 
-        for idx, fieldname in enumerate(search_fields, 1):
+        for position, fieldname in enumerate(search_fields, 1):
             if not (field := getattr(cls, fieldname, None)):
                 continue
 
@@ -348,21 +448,16 @@ class SearchMixin(Mixin):
                 continue
 
             if include_ranking:
-                rank_clauses.append(f"WHEN {condition} THEN {idx}")
+                rank_conditions.extend(field_rank_conditions(field, part, position))
             part_query |= condition
 
         if extra_conditions_fn:
-            for extra_idx, condition in enumerate(extra_conditions_fn(part), start=len(search_fields) + 1):
+            for position, condition in enumerate(extra_conditions_fn(part), start=len(search_fields) + 1):
                 if include_ranking:
-                    rank_clauses.append(f"WHEN {condition} THEN {extra_idx}")
+                    rank_conditions.append(FieldRankCondition(condition, MatchQuality.CONTAINS, position))
                 part_query |= condition
-                max_rank = max(max_rank, extra_idx)
 
-        return TermSearchResult(
-            query=part_query,
-            rank_clauses=rank_clauses,
-            max_rank=max_rank,
-        )
+        return TermSearchResult(query=part_query, rank_conditions=rank_conditions)
 
     @classmethod
     def _combine_search_query(
@@ -372,27 +467,27 @@ class SearchMixin(Mixin):
         mode: SearchTermMode,
     ) -> Query:
         """Combine one term query into the accumulated search query."""
-        return query & (~part_query if mode is SearchTermMode.EXCLUDE else part_query)
+        return query & (exclude_matches(part_query) if mode is SearchTermMode.EXCLUDE else part_query)
 
     @classmethod
-    def _apply_search_orderby(
-        cls,
-        builder: QueryBuilder,
-        rank_clauses: list[str],
-        max_rank: int,
-    ) -> QueryBuilder:
-        """Apply search ranking and preserve existing ordering."""
-        new_orderby = f"""CASE {" ".join(rank_clauses)} ELSE {max_rank + 1} END""" if rank_clauses else None
-
-        if existing_orderby := builder.select_kwargs.get("orderby"):
-            existing_orderby = rname(existing_orderby) if isinstance(existing_orderby, Field) else existing_orderby
-
-            new_orderby = f"{new_orderby}, {existing_orderby}" if new_orderby else existing_orderby
-
-        if new_orderby:
-            return builder.select(orderby=new_orderby)
-
-        return builder
+    def _apply_search_rank(cls, builder: QueryBuilder, rank_expression: str) -> QueryBuilder:
+        """Select the computed rank as `search_rank` and order by it (highest first), before any existing order."""
+        existing_orderby = builder.select_kwargs.get("orderby")
+        assert cls._db, "Search ranking requires a defined database table."
+        # like % should not be interpreted as %s formatted string in expression:
+        rank_orderby = ~cls._db.sql_expression(rank_expression.replace("%", "%%"), output_type="integer")
+        if isinstance(existing_orderby, (tuple, list)):
+            orderby = (rank_orderby, *existing_orderby)
+        elif existing_orderby:
+            orderby = (rank_orderby, existing_orderby)
+        else:
+            orderby = rank_orderby
+        default_fields = (cls.ALL,) if not builder.select_args else ()
+        return builder.select(
+            *default_fields,
+            f"({rank_expression}) AS search_rank",
+            orderby=t.cast(OrderBy | t.Iterable[OrderBy], orderby),
+        )
 
     @classmethod
     def _apply_search(
@@ -401,15 +496,14 @@ class SearchMixin(Mixin):
         builder: QueryBuilder,
         extra_conditions_fn: t.Callable[[str], t.Iterable[Query]] | None = None,
     ) -> QueryBuilder:
-        """Apply the legacy field-order search ranking."""
+        """Apply search ranked by match quality, then by search-field order."""
         search = (search or "").strip()
         if not search:
             return builder
 
         query = cls.id > 0  # start with true condition
         search_fields = cls._search_field_names()
-        rank_clauses: list[str] = []
-        max_rank = len(search_fields)
+        term_rank_conditions: list[list[FieldRankCondition]] = []
         for search_term in parsed_search_terms(search):
             term_match = cls._build_term_match(
                 search_term.part,
@@ -417,11 +511,13 @@ class SearchMixin(Mixin):
                 extra_conditions_fn=extra_conditions_fn,
                 include_ranking=search_term.mode is SearchTermMode.INCLUDE,
             )
-            rank_clauses.extend(term_match.rank_clauses)
-            max_rank = max(max_rank, term_match.max_rank)
+            term_rank_conditions.append(term_match.rank_conditions)
             query = cls._combine_search_query(query, term_match.query, search_term.mode)
 
-        return cls._apply_search_orderby(builder, rank_clauses, max_rank).where(query)
+        if rank_expression := field_rank_expression(term_rank_conditions):
+            builder = cls._apply_search_rank(builder, rank_expression)
+
+        return builder.where(query)
 
     @classmethod
     def apply_search(cls, search: str, builder: QueryBuilder) -> QueryBuilder:
@@ -573,26 +669,6 @@ class RankedSearchMixin(SearchMixin):
         return SearchRankRule(name=name, conditions_for_part=conditions_for_part)
 
     @classmethod
-    def _apply_ranked_search_orderby(cls, builder: QueryBuilder, rank_expression: str) -> QueryBuilder:
-        """Select and order by the computed rank while preserving deterministic ties."""
-        existing_orderby = builder.select_kwargs.get("orderby")
-        assert cls._db, "Ranked search requires a defined database table."
-        # like % should not be interpreted as %s formatted string in expression:
-        rank_orderby = ~cls._db.sql_expression(rank_expression.replace("%", "%%"), output_type="integer")
-        if isinstance(existing_orderby, (tuple, list)):
-            orderby = (rank_orderby, *existing_orderby)
-        elif existing_orderby:
-            orderby = (rank_orderby, existing_orderby)
-        else:
-            orderby = rank_orderby
-        default_fields = (cls.ALL,) if not builder.select_args else ()
-        return builder.select(
-            *default_fields,
-            f"({rank_expression}) AS search_rank",
-            orderby=t.cast(OrderBy | t.Iterable[OrderBy], orderby),
-        )
-
-    @classmethod
     def _ranked_term_query(
         cls,
         term_query: Query,
@@ -640,4 +716,4 @@ class RankedSearchMixin(SearchMixin):
             query = cls._combine_search_query(query, term_query, search_term.mode)
 
         rank_expression = " + ".join(rank_expressions) or "0"
-        return cls._apply_ranked_search_orderby(builder, rank_expression).where(query)
+        return cls._apply_search_rank(builder, rank_expression).where(query)

@@ -7,6 +7,7 @@ from .catalog_search_settings import (
     SearchRankWeightModelWithPrio_V1,
 )
 from .core import (
+    convert_bar_list_column_to_text_array_v1,
     convert_to_effdt_v1,
     create_effdted_model_view_with_prio_v4,
     create_trigram_index_v1,
@@ -47,6 +48,7 @@ __all__ = [
     "TaggedModelWithPrio_V1",
     "VisionModelWithPrio_V1",
     "VisionThemeDefinitionModelWithPrio_V1",
+    "convert_bar_list_column_to_text_array_v1",
     "convert_to_effdt_v1",
     "create_effdted_model_view_with_prio_v4",
     "create_trigram_index_v1",

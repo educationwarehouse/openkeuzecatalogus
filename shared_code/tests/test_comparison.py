@@ -11,6 +11,8 @@ from shared_code.modules.auth import AuthAdapter
 from shared_code.modules.comparison import ComparisonBackend
 from shared_code.tests.applog import RecordingApplogger
 
+NO_LINKS = {"links": [], "texts": []}
+
 
 def _make_backend(db: TypeDAL) -> ComparisonBackend:
     """Construct a comparison backend with its public catalogue dependencies."""
@@ -24,7 +26,7 @@ def _make_backend(db: TypeDAL) -> ComparisonBackend:
     ("catalog_kind", "composition", "other_composition"),
     [("product", "single", "package"), ("package", "package", "single")],
 )
-def test_product_comparison_keeps_url_order_and_uses_model_labels_and_representers(
+def test_product_comparison_keeps_url_order_and_uses_model_labels(
     catalog_kind: t.Literal["product", "package"],
     composition: str,
     other_composition: str,
@@ -34,7 +36,7 @@ def test_product_comparison_keeps_url_order_and_uses_model_labels_and_represente
     method_factory: t.Callable[..., MethodEd],
     product_factory: t.Callable[..., ProductEd],
 ) -> None:
-    """Public product comparisons serialize readable labels and represented values."""
+    """Public product comparisons keep URL order, readable labels and raw values for the template."""
     assert migrated_db_per_file is None
 
     supplier = supplier_factory(name="Comparison Supplier", email_domains=["comparison.example.test"])
@@ -90,12 +92,14 @@ def test_product_comparison_keeps_url_order_and_uses_model_labels_and_represente
         "name": "name",
         "label": "Product Naam",
         "values": ["Second Product", "First Product"],
+        "links": [NO_LINKS, NO_LINKS],
         "different": True,
     }
     assert fields["levels"] == {
         "name": "levels",
         "label": "Niveaus",
-        "values": ["", "Leerjaar 1, Leerjaar 2"],
+        "values": [[], ["Leerjaar 1", "Leerjaar 2"]],
+        "links": [NO_LINKS, NO_LINKS],
         "different": True,
     }
     assert not fields.keys() & {
@@ -110,6 +114,102 @@ def test_product_comparison_keeps_url_order_and_uses_model_labels_and_represente
         "supplier_gid",
         "method_gid",
     }
+
+
+def test_product_comparison_keeps_represented_fields_raw_for_single_template_representation(
+    migrated_db_per_file: None,
+    db_per_file: TypeDAL,
+    supplier_factory: t.Callable[..., Supplier],
+    method_factory: t.Callable[..., MethodEd],
+    product_factory: t.Callable[..., ProductEd],
+) -> None:
+    """Fields with model representers stay raw, while differences are judged on their represented text."""
+    assert migrated_db_per_file is None
+
+    supplier = supplier_factory(name="Delivery Supplier", email_domains=["delivery-comparison.example.test"])
+    method = method_factory(supplier_gid=supplier.gid, olid="delivery-comparison-method", name="Delivery Method")
+    first = product_factory(
+        supplier_gid=supplier.gid,
+        method_gid=method.gid,
+        olid="delivery-comparison-first",
+        name="First Delivery Product",
+        physical_digital_mix="digital",
+        digital_folio_mix=["school-all", "customer-student"],
+    )
+    second = product_factory(
+        supplier_gid=supplier.gid,
+        method_gid=method.gid,
+        olid="delivery-comparison-second",
+        name="Second Delivery Product",
+        physical_digital_mix="mix",
+        digital_folio_mix=["customer-student", "school-all"],
+    )
+
+    page = _make_backend(db_per_file).load_public_comparison("product", [first.gid, second.gid])
+
+    fields = {field["name"]: field for field in page["fields"]}
+    assert fields["digital_folio_mix"] == {
+        "name": "digital_folio_mix",
+        "label": "Levering aan",
+        "values": [["school-all", "customer-student"], ["customer-student", "school-all"]],
+        "links": [NO_LINKS, NO_LINKS],
+        "different": False,
+    }
+    assert fields["physical_digital_mix"] == {
+        "name": "physical_digital_mix",
+        "label": "Digitaal/Folio/Mix",
+        "values": ["digital", "mix"],
+        "links": [NO_LINKS, NO_LINKS],
+        "different": True,
+    }
+    assert fields["supplier"]["values"] == ["Delivery Supplier", "Delivery Supplier"]
+    assert fields["supplier"]["different"] is False
+
+
+def test_product_comparison_keeps_every_url_of_a_list_field(
+    migrated_db_per_file: None,
+    db_per_file: TypeDAL,
+    supplier_factory: t.Callable[..., Supplier],
+    method_factory: t.Callable[..., MethodEd],
+    product_factory: t.Callable[..., ProductEd],
+) -> None:
+    """Several access URLs stay separate links, and the text items next to them are kept."""
+    assert migrated_db_per_file is None
+
+    supplier = supplier_factory(name="Comparison Link Supplier", email_domains=["comparison-links.example.test"])
+    method = method_factory(supplier_gid=supplier.gid, olid="comparison-links-method", name="Links Method")
+    several = product_factory(
+        supplier_gid=supplier.gid,
+        method_gid=method.gid,
+        olid="comparison-links-several",
+        name="Several Links",
+        composition="single",
+        more_information="https://example.test/info",
+        specific_access_urls=["https://example.test/a", "geen link", "https://example.test/b"],
+    )
+    none = product_factory(
+        supplier_gid=supplier.gid,
+        method_gid=method.gid,
+        olid="comparison-links-none",
+        name="No Links",
+        composition="single",
+        more_information="Bel de aanbieder",
+    )
+
+    page = _make_backend(db_per_file).load_public_comparison("product", [several.gid, none.gid])
+
+    fields = {field["name"]: field for field in page["fields"]}
+    assert fields["specific_access_urls"]["links"] == [
+        {"links": ["https://example.test/a", "https://example.test/b"], "texts": ["geen link"]},
+        NO_LINKS,
+    ]
+    assert fields["specific_access_urls"]["values"][0] == [
+        "https://example.test/a",
+        "geen link",
+        "https://example.test/b",
+    ]
+    assert fields["more_information"]["links"] == [{"links": ["https://example.test/info"], "texts": []}, NO_LINKS]
+    assert fields["more_information"]["values"] == ["https://example.test/info", "Bel de aanbieder"]
 
 
 def test_method_comparison_prefers_method_visions_over_supplier_visions(

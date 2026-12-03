@@ -12,9 +12,10 @@ configurations:
       - $in_app/assets/js/app-navigation.ts
       - $in_app/assets/js/auth-form.ts
       - $in_app/assets/js/faq.ts
-      - py4web/apps/private/assets/js/javascript_dependencies.js
+      - $in_app/assets/js/javascript_dependencies.js
       - $in_app/assets/js/bootstrap-flash.js
       - $in_app/assets/js/editor.js
+      - $in_app/assets/js/planning.js
       - $in_app/assets/js/multiselectwidget.ts
       - $in_app/assets/js/singleselectwidget.ts
       - $in_app/assets/js/native-select.ts

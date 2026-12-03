@@ -51,6 +51,13 @@ Notes:
 - The command syncs files only; it does not create commits in the public repository.
 - Commit policy ("one commit per release") remains an operational convention around this command.
 
+## Running Without the Private App
+
+The mirror strips every app in `PRIVATE_APPS`. Other apps must not import from `apps/private` or
+load its static files, and when `apps/private` is absent, `PRIVATE_APP_ENABLED` turns off and links
+to the private app disappear. Before publishing a prepared mirror, smoke-test that it boots and that
+public pages, login, and admin load without 404s.
+
 ## Notes
 
 - Excluding `.gitignore` paths is mainly for safe/clean testing behavior (for example preventing accidental overwrite of local `.env` files), even if those files would not normally be committed.

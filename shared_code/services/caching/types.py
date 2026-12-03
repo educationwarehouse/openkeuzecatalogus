@@ -1,8 +1,8 @@
 """Types shared by the cache contract, its helpers and its backends."""
 
 import dataclasses as dc
+import datetime as dt
 import typing as t
-from datetime import timedelta
 
 PUBLIC_SCOPE = "public"
 
@@ -50,11 +50,11 @@ type DepSet = set[Dep]
 
 @t.runtime_checkable
 class ScopeIdentity(t.Protocol):
-    """The actor-shaped half of a scope, as `AuthActor` provides it.
+    """Actor kind and identifier used to scope cache entries.
 
-    Read-only: a scope is only ever asked what it is, never told. Declaring the
-    members as plain attributes would demand they be writable, which rules out
-    the frozen dataclasses that actors usually are.
+    `AuthActor` implements this interface. Read-only properties allow frozen
+    dataclasses to implement the protocol; plain attributes would require
+    writable members.
     """
 
     @property
@@ -73,4 +73,4 @@ An actor for per-user results, a plain string for a coarser discriminator such
 as a role or tenant, or `None` for data everybody may share.
 """
 
-type TTL = int | float | timedelta | None
+type TTL = int | float | dt.timedelta | None

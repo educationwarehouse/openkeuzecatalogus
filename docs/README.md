@@ -125,12 +125,14 @@ They do **not** represent final product domains. Replace them with actual bounde
 - [Search ranking](architecture/search-ranking.md)
 - [Caching and request tracking](architecture/caching.md)
 - [Public catalogue pages and comparisons](architecture/public-catalogue.md)
+- [Outbound link click tracking](architecture/link-tracking.md)
 - [Scraper import architecture](architecture/scraper-imports.md)
 - [Effective-dated `_ed` and `_model` tables](architecture/effective-dated-models.md)
 - [OLID identifiers](architecture/olid.md)
 - [Supplier memberships and access control](architecture/supplier-memberships.md)
 - [Queue processing (`pgq/`)](architecture/queue-processing.md)
 - [Database context ownership](architecture/database-contexts.md)
+- [Acceptance environments and install profiles](deployment/acceptance-environments.md)
 
 ## Development Docs
 

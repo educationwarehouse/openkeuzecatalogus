@@ -1,5 +1,7 @@
 """Browser-level coverage for public catalogue endpoints."""
 
+import re
+
 import pytest
 from playwright.sync_api import Browser, Page, expect
 
@@ -148,3 +150,57 @@ def test_package_detail_lists_its_components_and_components_lead_back(
 
     page.get_by_role("link", name=f"Terug naar pakket {package_name}").click()
     expect(page.locator("main h1")).to_have_text(package_name)
+
+
+def test_compare_page_shows_represented_delivery_values_once(page: Page, seed_browser_data: BrowserDataLoader) -> None:
+    """The comparison shows Dutch delivery labels instead of re-representing already rendered text."""
+    data = seed_browser_data(page, scenario="compare")
+    page.goto(f"{BASE_URL}/auth/logout")
+    page.goto(f"{BASE_URL}/compare/product/{'/'.join(data['product_gids'])}")
+
+    delivery_row = page.locator(".comparison-row").filter(
+        has=page.locator(".comparison-label", has_text="Levering aan")
+    )
+    delivery_values = delivery_row.locator(".comparison-value")
+    first_delivery = delivery_values.nth(0)
+    second_delivery = delivery_values.nth(1)
+    expect(first_delivery).to_contain_text("Via school:")
+    expect(first_delivery).to_contain_text("Hele school")
+    expect(first_delivery).to_contain_text("Particulier:")
+    expect(first_delivery).to_contain_text("Leerling koopt zelf")
+    expect(first_delivery).not_to_contain_text("Overig")
+    expect(second_delivery).to_have_text("Hele school")
+    expect(delivery_row).to_have_class(re.compile(r"\bcomparison-row-different\b"))
+
+    mix_row = page.locator(".comparison-row").filter(
+        has=page.locator(".comparison-label", has_text="Digitaal/Folio/Mix")
+    )
+    expect(mix_row.locator(".comparison-value")).to_have_text(["Digitaal", "Mix"])
+
+
+def test_product_comparison_shows_price_tiers_as_a_table(page: Page, seed_browser_data: BrowserDataLoader) -> None:
+    """Comparing a product with price tiers shows the same tier table as the detail page."""
+    data = seed_browser_data(page, scenario="tiered_pricing")
+    tiered_name, fixed_name = data["material_names"]
+    page.goto(f"{BASE_URL}/auth/logout")
+    page.goto(f"{BASE_URL}/producten?view=list")
+    expect(page.locator("#catalog-filters .okl-skeleton")).to_have_count(0)
+    with page.expect_response(lambda response: "/results" in response.url):
+        page.get_by_role("searchbox", name="Zoekterm", exact=True).fill(data["search_term"])
+
+    for name in (tiered_name, fixed_name):
+        page.locator(".catalog-result-item").filter(has_text=name).get_by_role("checkbox").check()
+    page.get_by_role("button", name="Vergelijk leermiddelen 2", exact=True).click()
+    page.get_by_role("link", name="Vergelijk geselecteerde producten", exact=True).click()
+
+    expect(page.locator("main h1")).to_have_text("Vergelijken")
+    row = page.locator(".comparison-row").filter(has=page.locator(".comparison-label", has_text="Staffelprijzen"))
+    tier_table = row.locator("table.okl-price-tiers")
+    expect(tier_table).to_have_count(1)
+    expect(tier_table.locator("caption")).to_have_text("Staffelprijzen naar schoolgrootte")
+    expect(tier_table.locator("tbody tr")).to_have_text(
+        [
+            re.compile(r"200\s*€\s157,02\s*€\s190,00"),
+            re.compile(r"400\s*Niet opgegeven\s*€\s290,00"),
+        ]
+    )

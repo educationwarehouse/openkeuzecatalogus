@@ -2,6 +2,7 @@
 
 import datetime as dt
 import typing as t
+from shared_code.data_model.constants import JsonObject, ProductTieredPricing
 from shared_code.modules.scrapers.errors import ImportErrorCode
 
 class ImportMethod(t.TypedDict, total=False):
@@ -55,6 +56,8 @@ class ImportProduct(t.TypedDict, total=False):
     level_x_year: list[str]
     sample_copies_link: str
     recommended_price: float
+    recommended_price_excl: float
+    tiered_pricing: ProductTieredPricing | None
     weight: float
     dimensions: str
     demo_environment_link: str
@@ -98,7 +101,7 @@ class ImportProduct(t.TypedDict, total=False):
     sync_gid: str | None
     gid: str
     _errors: list[ImportErrorCode]
-    _source_row: dict[str, object]
+    _source_row: JsonObject
     _source_row_index: int
     _source_row_validation_errors: list[str]
     bundle_product_olids: list[str]
@@ -119,6 +122,8 @@ class ImportSupplier(t.TypedDict, total=False):
     endpoint_base_url: str | None
     endpoint_publisher: str | None
     endpoint_uses_pagination: bool
+    endpoint_token_url: str | None
+    endpoint_client_id: str | None
     effdt: dt.datetime
     effstatus: bool
     last_saved_by: str

@@ -1,7 +1,6 @@
 """Shared importer flow helpers for effective-dated scraper imports."""
 
 import dataclasses as dc
-import datetime as dt
 import hashlib
 import math
 import re
@@ -26,7 +25,7 @@ from shared_code.data_model import (
 )
 from shared_code.data_model.constants import INTERNAL_FIELD_NAMES
 from shared_code.data_model.validators import validate_fields
-from shared_code.infra.database import DatabaseContext, rebuild_model
+from shared_code.infra.database import DatabaseContext, sync_model
 from shared_code.migrations.migration_support import no_triggers
 from shared_code.migrations.migration_support.olid import replace_method_olid_v1
 from shared_code.modules.scrapers.errors import ImportErrorCode, ImportWarningCode, normalize_import_error_codes
@@ -45,11 +44,12 @@ from shared_code.modules.scrapers.types import (
     ImportSupplier,
     ImportTypeStats,
     ImportVision,
-    JsonObject,
+    SkippedImportEntity,
     SupplierTypeStats,
     to_err_prio,
 )
 from shared_code.services import ImageStorage
+from shared_code.util.time import utcnow
 
 # Standardized numeric tolerance for import comparisons (shared across all numeric fields).
 NUMERIC_ABS_TOLERANCE = 0.005
@@ -418,6 +418,24 @@ def _linked_product_olids(products: list[ImportProduct]) -> set[str]:
     return linked_product_olids
 
 
+PRODUCT_IDENTITY_FIELDS = ("supplier_gid", "olid", "name", "method_olid")
+
+
+def _lacks_product_identity(product_data: ImportMethod | ImportProduct, row_errors: t.Iterable[str]) -> bool:
+    """Return whether an invalid product row misses the fields needed to store it."""
+    return ImportErrorCode.ROW_VALIDATION_FAILED in row_errors and not all(
+        product_data.get(field) for field in PRODUCT_IDENTITY_FIELDS
+    )
+
+
+def _skip_reasons_for_errors(row_errors: t.Iterable[str]) -> list[ImportWarningCode]:
+    """Translate the errors that made a row unstorable into warning-tab codes."""
+    if ImportErrorCode.ROW_VALIDATION_FAILED in row_errors:
+        return [ImportWarningCode.EDUV_VALIDATION_FAILED]
+    else:
+        return [ImportWarningCode.UNKNOWN_SKIP_REASON]
+
+
 def _keep_for_import(
     data: ImportMethod | ImportProduct, kind: str, type_stats: ImportTypeStats, stats: ImportStats
 ) -> bool:
@@ -429,6 +447,20 @@ def _keep_for_import(
     supplier_stats = _supplier_type_stats(stats, data.get("supplier_gid"), kind)
     supplier_stats.seen += 1
     supplier_stats.skipped += 1
+
+    reasons = [ImportWarningCode.PO_ONLY_LEVELS]
+    if kind == "products" and _lacks_product_identity(data, data.get("_errors", [])):
+        reasons.append(ImportWarningCode.EDUV_VALIDATION_FAILED)
+
+    stats.skipped_entities.append(
+        SkippedImportEntity(
+            entity_type="method" if kind == "methods" else "product",
+            reasons=reasons,
+            supplier_gid=data.get("supplier_gid"),
+            entity_olid=data.get("olid"),
+            entity_name=data.get("name"),
+        )
+    )
     return False
 
 
@@ -467,14 +499,40 @@ def _incoming_bundle_triples(
     return incoming_triples
 
 
+def _empty_value(ed_table: type[TypedTable], field_name: str) -> t.Any:
+    """Return the value for a field without data: its default when it must not be empty, otherwise None.
+
+    Validation rejects None for a required field, so an import would otherwise keep failing on
+    records that once stored NULL there.
+    """
+    field = ed_table[field_name]
+    if not field.notnull or field.default is None:
+        return None
+    elif callable(field.default):
+        return field.default()
+    else:
+        return field.default
+
+
 def _with_payload_defaults(
-    incoming_data: AnyDict, gid: str, source_defaults: TypedTable | None, payload_fields: list[str]
+    ed_table: type[TypedTable],
+    incoming_data: AnyDict,
+    gid: str,
+    source_defaults: TypedTable | None,
+    payload_fields: list[str],
 ) -> AnyDict:
     """Fill omitted payload fields from the prior version without replacing explicit values."""
     to_insert: AnyDict = dict(incoming_data, gid=gid)
-    if source_defaults is not None:
-        for field in payload_fields:
-            to_insert.setdefault(field, getattr(source_defaults, field, None))
+    if source_defaults is None:
+        return to_insert
+
+    for field in payload_fields:
+        inherited = getattr(source_defaults, field, None)
+        if inherited is None:
+            inherited = _empty_value(ed_table, field)
+
+        to_insert.setdefault(field, inherited)
+
     return to_insert
 
 
@@ -579,7 +637,7 @@ class ImportFlow(Domain):
         payload_fields = _payload_fields(model_table, compare_exclude_columns)
         provided_data = dict(incoming_data)
         if clear_missing_fields:
-            incoming_data = dict.fromkeys(payload_fields) | incoming_data
+            incoming_data = {field: _empty_value(ed_table, field) for field in payload_fields} | incoming_data
 
         latest_same_prio = (
             ed_table.where((ed_table.gid == gid) & (ed_table.prio == resolved_prio))
@@ -613,7 +671,7 @@ class ImportFlow(Domain):
             print(f"[import-changed] {ed_table._rname} gid={gid} changed_fields={changed_fields}")
 
         source_defaults = None if clear_missing_fields else latest_same_prio or fallback_current
-        to_insert = _with_payload_defaults(incoming_data, gid, source_defaults, payload_fields)
+        to_insert = _with_payload_defaults(ed_table, incoming_data, gid, source_defaults, payload_fields)
 
         valid_fields = set(ed_table.fields) - {"id"}
         filtered_payload = {field: value for field, value in to_insert.items() if field in valid_fields}
@@ -622,7 +680,7 @@ class ImportFlow(Domain):
             prio=resolved_prio,
             last_saved_by=last_saved_by,
             effstatus=effstatus,
-            effdt=dt.datetime.now(),
+            effdt=utcnow(),
         )
 
         validation_errors = _validate_business_fields(
@@ -735,7 +793,7 @@ class ImportFlow(Domain):
                 elif status.status == ChangeStatus.INVALID:
                     stats.issues += 1
 
-            rebuild_model(self.db, "supplier")
+            sync_model(self.db, "supplier")
         return stats
 
     def mark_removed_with_prio(
@@ -787,10 +845,23 @@ class ImportFlow(Domain):
             method_stats.seen += 1
             supplier_stats = _supplier_type_stats(stats, method_data.get("supplier_gid"), "methods")
             supplier_stats.seen += 1
+            source_supplier_gid = method_data.get("supplier_gid")
+            source_olid = method_data.get("olid")
+            source_name = method_data.get("name")
+
             method_data, method_errors = prepare_method_data(method_data, method_gid_by_olid=method_gid_by_olid)
             if not method_data:
                 method_stats.skipped += 1
                 supplier_stats.skipped += 1
+                stats.skipped_entities.append(
+                    SkippedImportEntity(
+                        entity_type="method",
+                        reasons=_skip_reasons_for_errors(method_errors),
+                        supplier_gid=source_supplier_gid,
+                        entity_olid=source_olid,
+                        entity_name=source_name,
+                    )
+                )
                 continue
 
             gid = method_data["gid"]
@@ -843,7 +914,7 @@ class ImportFlow(Domain):
                 )
             method_name_by_gid[gid] = method_data.get("name") or method_name_by_gid.get(gid, "")
 
-        rebuild_model(self.db, "method")
+        sync_model(self.db, "method")
         return imported_method_gids
 
     def import_products(
@@ -867,7 +938,7 @@ class ImportFlow(Domain):
             product_stats.seen += 1
             supplier_stats = _supplier_type_stats(stats, product_data.get("supplier_gid"), "products")
             supplier_stats.seen += 1
-            source_row = t.cast(JsonObject | None, product_data.pop("_source_row", None))
+            source_row = product_data.pop("_source_row", None)
             source_row_index = product_data.pop("_source_row_index", None)
             source_row_validation_errors = product_data.pop("_source_row_validation_errors", [])
             source_supplier_gid = product_data.get("supplier_gid")
@@ -882,6 +953,15 @@ class ImportFlow(Domain):
             if not product_data:
                 product_stats.skipped += 1
                 supplier_stats.skipped += 1
+                stats.skipped_entities.append(
+                    SkippedImportEntity(
+                        entity_type="product",
+                        reasons=_skip_reasons_for_errors(product_errors),
+                        supplier_gid=source_supplier_gid,
+                        entity_olid=source_olid,
+                        entity_name=source_name,
+                    )
+                )
                 if product_errors:
                     product_stats.issues += 1
                     supplier_stats.issues += 1
@@ -969,7 +1049,7 @@ class ImportFlow(Domain):
                     ),
                 )
 
-        rebuild_model(self.db, "product")
+        sync_model(self.db, "product")
         return product_prio_by_gid
 
     def import_bundle_relations(
@@ -1019,7 +1099,7 @@ class ImportFlow(Domain):
                 verbose=verbose,
             )
 
-        rebuild_model(self.db, "tagged")
+        sync_model(self.db, "tagged")
 
     def mark_removed_methods_and_products(
         self,
@@ -1047,7 +1127,7 @@ class ImportFlow(Domain):
             )
             method_stats.removed += removed
             _supplier_type_stats(stats, scoped_supplier_gid, "methods").removed += removed
-        rebuild_model(self.db, "method")
+        sync_model(self.db, "method")
 
         for scoped_supplier_gid in supplier_scopes:
             removed = self.mark_removed_with_prio(
@@ -1060,7 +1140,7 @@ class ImportFlow(Domain):
             )
             product_stats.removed += removed
             _supplier_type_stats(stats, scoped_supplier_gid, "products").removed += removed
-        rebuild_model(self.db, "product")
+        sync_model(self.db, "product")
 
     def import_methods_and_products(
         self,
@@ -1095,6 +1175,7 @@ class ImportFlow(Domain):
             str(method_olid) for product_data in products if (method_olid := product_data.get("method_olid"))
         }
         linked_product_olids = _linked_product_olids(products)
+        stats.imported_product_olids = product_olids
 
         method_gid_by_olid, method_olid_replacements = _preload_method_gids(
             methods, method_olids | method_olids_from_products
@@ -1127,7 +1208,7 @@ class ImportFlow(Domain):
                 replace_method_olid_v1(self.db, old, new, last_saved_by=last_saved_by)
 
             if method_olid_replacements:
-                rebuild_model(self.db, "method")
+                sync_model(self.db, "method")
 
             imported_method_gids = self.import_methods(
                 methods=methods,
@@ -1260,7 +1341,12 @@ def active_available_rows_at_prio(
     prio: int | ImportPriority,
     supplier_gid: str | None = None,
 ) -> list[tuple[str, str]]:
-    """Return active, available gids and names at one priority and supplier."""
+    """Return active, available gids and names at one priority and supplier.
+
+    The latest version at the priority is chosen before filtering on supplier. A gid whose
+    latest version belongs to another supplier, or was archived under one, is no longer this
+    supplier's to remove; marking it would reactivate it next to a newly imported duplicate.
+    """
     db = ed_table._db
     assert db, "can't use a table without a db"
 
@@ -1272,16 +1358,21 @@ def active_available_rows_at_prio(
                 name,
                 available,
                 effstatus,
+                supplier_gid,
                 ROW_NUMBER() OVER (PARTITION BY gid ORDER BY effdt DESC) AS row_nr
             FROM {ed_table._rname}
             WHERE prio = %(prio)s
-              AND (%(supplier_gid)s IS NULL OR supplier_gid = %(supplier_gid)s)
+              AND (
+                  %(supplier_gid)s IS NULL
+                  OR gid IN (SELECT gid FROM {ed_table._rname} WHERE supplier_gid = %(supplier_gid)s)
+              )
         )
         SELECT gid, name
         FROM ranked
         WHERE row_nr = 1
           AND effstatus = 'T'
           AND COALESCE(available, '') != 'verwijderd'
+          AND (%(supplier_gid)s IS NULL OR supplier_gid = %(supplier_gid)s)
     """  # noqa S608: all parameters are in our control so no SQL injection possible
     rows = db.executesql(sql, placeholders={"prio": resolved_prio, "supplier_gid": supplier_gid})
     return [(str(gid), str(name or gid)) for gid, name in rows]
@@ -1347,9 +1438,7 @@ def prepare_product_data(
     raw_errors: list[ImportErrorCode] = product_data.pop("_errors", [])
     row_errors = list(raw_errors) if isinstance(raw_errors, list) else []
 
-    if ImportErrorCode.ROW_VALIDATION_FAILED in row_errors and not all(
-        product_data.get(field) for field in ("supplier_gid", "olid", "name", "method_olid")
-    ):
+    if _lacks_product_identity(product_data, row_errors):
         return None, row_errors
 
     if not product_data.get("method_gid"):

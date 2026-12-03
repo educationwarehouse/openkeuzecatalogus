@@ -2,7 +2,7 @@
 
 import typing as t
 
-from shared_code.data_model import Product, Supplier
+from shared_code.data_model import Method, Product, Supplier
 from shared_code.data_model.constants.catalog import PARTICIPATION_LABELS
 from shared_code.modules.products import ProductBackend
 
@@ -25,7 +25,13 @@ class CatalogueParticipationGroup(t.TypedDict):
 
 def catalogue_participation_groups() -> list[CatalogueParticipationGroup]:
     """Prefer actual public products over the manually maintained expectation."""
-    available_gids = set(ProductBackend.public_product_query(preselect_public=False).column(Product.supplier_gid))
+    # Keep the required public relations without loading their fields for every product.
+    available_gids = set(
+        ProductBackend.public_product_base_query()
+        .where(Product.method_gid.belongs(Method.select(Method.gid).to_sql()))
+        .where(Product.supplier_gid.belongs(Supplier.select(Supplier.gid).to_sql()))
+        .column(Product.supplier_gid, distinct=True)
+    )
     groups = {
         key: CatalogueParticipationGroup(key=key, label=label, count=0, suppliers=[])
         for key, label in (

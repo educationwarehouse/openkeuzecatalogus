@@ -202,7 +202,7 @@ def do_something_20260728_001(db: TypeDAL) -> bool:
 
 For the semantics, see [Effective-dated models](../architecture/effective-dated-models.md). When creating a new `_ed` source table, follow the standard shape:
 
-- Standard columns: `id serial PRIMARY KEY`, `gid uuid NOT NULL DEFAULT uuidv4()`, `effdt timestamp DEFAULT utcnow()`, `effstatus boolean DEFAULT TRUE`, `prio integer DEFAULT 0`, `last_saved_by varchar`, `created_at`/`updated_at timestamp DEFAULT CURRENT_TIMESTAMP`.
+- Standard columns: `id serial PRIMARY KEY`, `gid uuid NOT NULL DEFAULT uuidv4()`, `effdt timestamp DEFAULT utcnow()`, `effstatus boolean DEFAULT TRUE`, `prio integer DEFAULT 0`, `last_saved_by varchar`, `created_at`/`updated_at timestamp DEFAULT utcnow()`.
 - `sync_gid uuid DEFAULT uuidv7() NOT NULL` with `CONSTRAINT <table>_unique_sync_gid UNIQUE` — this is the row-level upsert key for sync/import.
 - Standard indexes:
     - `<table>_id_effdt ON <table> (gid ASC, effdt DESC, id ASC)`

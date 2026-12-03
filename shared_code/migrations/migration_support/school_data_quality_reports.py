@@ -313,3 +313,52 @@ class SchoolsWithoutEmailDomainReport_V1b(ViewMigrationManager):
     def down(self) -> None:
         """Drop the report view before its source model is rebuilt."""
         self.db.executesql("DROP VIEW IF EXISTS schools_without_email_domain_report_v1;")
+
+
+# noinspection PyPep8Naming
+class SchoolsWithoutEmailDomainReport_V2(ViewMigrationManager):
+    """Manage the email-domain report now that `email_domains` is a native text array."""
+
+    uses = (OrganisationModelWithPrio_V1, TaggedModelWithPrio_V1)
+
+    replaces = SchoolsWithoutEmailDomainReport_V1b
+
+    since = "convert_email_domains_to_arrays_20261116_004"
+
+    def up(self) -> None:
+        """Create the report view."""
+        fix_url_format = f"{platform_base_url()}/admin/board/%s/schools/edit/%s"
+        self.db.executesql(
+            """
+            CREATE VIEW schools_without_email_domain_report_v1 AS
+            WITH school_boards AS (
+                SELECT DISTINCT ON (board_school.object_gid)
+                       board_school.object_gid AS school_gid,
+                       board.gid AS board_gid
+                FROM tagged_model AS board_school
+                JOIN organisation_model AS board
+                  ON board.gid = board_school.subject_gid
+                WHERE board_school.predicate = 'IS_BOARD_OF'
+                ORDER BY board_school.object_gid, board.gid
+            )
+            SELECT school.gid AS school_gid,
+                   school.name AS school_name,
+                   school.brin,
+                   school.vestigingscode,
+                   school.city,
+                   CASE
+                       WHEN school_boards.board_gid IS NULL THEN '#'
+                       ELSE FORMAT(%(fix_url_format)s, school_boards.board_gid, school.gid)
+                   END AS fix_url
+            FROM organisation_model AS school
+            LEFT JOIN school_boards
+              ON school_boards.school_gid = school.gid
+            WHERE school.organisation_type = 'school'
+              AND COALESCE(cardinality(school.email_domains), 0) = 0;
+            """,
+            placeholders={"fix_url_format": fix_url_format},
+        )
+
+    def down(self) -> None:
+        """Drop the report view before its source model is rebuilt."""
+        self.db.executesql("DROP VIEW IF EXISTS schools_without_email_domain_report_v1;")

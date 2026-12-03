@@ -20,11 +20,11 @@ De security scan is bedoeld als controle op kwetsbaarheden en mogelijke secrets.
 
 ## SSD-koppeling
 
-Deze inrichting sluit aan op **SSD-3 Veilige externe componenten**. SSD-3 stelt dat applicaties veilige en actief onderhouden externe componenten moeten gebruiken, zodat de applicatie niet kwetsbaar wordt door kwetsbaarheden of kwaadaardige logica in externe componenten. De SSD noemt hierbij ook dependency management tooling als technische ondersteuning voor lifecycle management, actualisering en patching. :contentReference[oaicite:0]{index=0} :contentReference[oaicite:1]{index=1}
+Deze inrichting sluit aan op **SSD-3 Veilige externe componenten**. SSD-3 stelt dat applicaties veilige en actief onderhouden externe componenten moeten gebruiken, zodat de applicatie niet kwetsbaar wordt door kwetsbaarheden of kwaadaardige logica in externe componenten. De SSD noemt hierbij ook dependency management tooling als technische ondersteuning voor lifecycle management, actualisering en patching.
 
-De secrets scan sluit aan op **SSD-5 Authenticatie van gebruikers en systemen**, waarin onder andere wordt benoemd dat hard gecodeerde wachtwoorden niet gebruikt moeten worden. :contentReference[oaicite:2]{index=2}
+De secrets scan sluit aan op **SSD-5 Authenticatie van gebruikers en systemen**, waarin onder andere wordt benoemd dat hard gecodeerde wachtwoorden niet gebruikt moeten worden.
 
-Wanneer een bevinding bewust niet wordt opgelost, moet dit volgens het SSD-principe **Comply or Explain** worden onderbouwd met een risicoafweging en expliciete acceptatie. :contentReference[oaicite:3]{index=3}
+Wanneer een bevinding bewust niet wordt opgelost, moet dit volgens het SSD-principe **Comply or Explain** worden onderbouwd met een risicoafweging en expliciete acceptatie.
 
 ## Bestanden in de repository
 

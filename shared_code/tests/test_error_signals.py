@@ -90,3 +90,13 @@ def test_queued_signal_uses_the_injected_backend(
     assert error_tickets.process_ticket_signal_queue() == 1
     assert error_tickets.process_ticket_signal_queue() == 0
     assert "[error-signal]" in capsys.readouterr().out
+
+
+def test_ticket_timestamp_is_displayed_in_dutch_time() -> None:
+    """The stored UTC timestamp is shown in Dutch time; unparsable legacy values are shown as-is."""
+    meta = _ticket("TICKET-TZ").meta
+
+    assert meta.display_timestamp() == "23-07-2026 12:00:00"
+
+    meta.timestamp = "not a timestamp"
+    assert meta.display_timestamp() == "not a timestamp"

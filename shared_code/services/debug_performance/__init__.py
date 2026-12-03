@@ -2,11 +2,13 @@
 
 import contextlib
 import dataclasses as dc
-import os
 import time
+import types
 import typing as t
 
 from endow import GraphBuilder, Service
+
+from shared_code.util.env.state_of_development import StateOfDevelopment
 
 
 @dc.dataclass
@@ -77,7 +79,7 @@ class DebugPerformanceScope:
         self,
         exc_type: type[BaseException] | None,
         exc_value: BaseException | None,
-        traceback: object,
+        traceback: types.TracebackType | None,
     ) -> None:
         """Finish timing, report the outermost scope, and restore the scope stack."""
         try:
@@ -124,8 +126,9 @@ class DebugPerformanceService(Service):
 
     @classmethod
     def from_env(cls, builder: GraphBuilder) -> t.Self:
-        """Enable diagnostics in development and test environments."""
-        return cls(enabled=os.getenv("STATE_OF_DEVELOPMENT", "").upper() in {"ONT", "TEST"})
+        """Enable diagnostics in development and test environments; an unset state disables them."""
+        # Falling back on PRD keeps diagnostics off when `STATE_OF_DEVELOPMENT` is missing.
+        return cls(enabled=StateOfDevelopment.from_environ(default=StateOfDevelopment.PRD).is_ontwikkel())
 
     def __call__(self, namespace: str) -> DebugPerformanceScope:
         """Collect checkpoint deltas and print a report when the outer block exits."""

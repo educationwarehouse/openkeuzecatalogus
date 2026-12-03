@@ -11,7 +11,7 @@ from typedal import TypeDAL, TypedField, TypedTable
 from yayarl import URL
 
 from shared_code.data_model.tables.base import TableWithGid
-from shared_code.modules.scrapers.eduv import fetch_eduv_products
+from shared_code.modules.scrapers.eduv import fetch_eduv_products, normalize_publisher_name
 from shared_code.modules.scrapers.kennisnet import KENNISNET_CATALOGUE_BASE_URL
 from shared_code.util.time import ensure_utc, utcnow
 
@@ -168,18 +168,22 @@ def _replace_catalogue_rows(base_url: URL = KENNISNET_CATALOGUE_BASE_URL) -> Non
     v1_products = fetch_eduv_products(base_url / "v1/products", uses_pagination=True)
     v2_products = fetch_eduv_products(base_url / "v2/products", uses_pagination=True)
     v2_publishers = {_publisher(product) for product in v2_products}
+    # A publisher spelled differently in v1 is still the same publisher, so v2 wins for it too.
+    v2_publisher_keys = {normalize_publisher_name(publisher) for publisher in v2_publishers}
+    v1_only_products = [
+        product for product in v1_products if normalize_publisher_name(_publisher(product)) not in v2_publisher_keys
+    ]
 
     KennisnetCatalogueProduct.truncate()
     KennisnetCataloguePublisher.truncate()
     for product in v2_products:
         _insert_product(product, "v2")
-    for product in v1_products:
-        if _publisher(product) not in v2_publishers:
-            _insert_product(product, "v1")
+    for product in v1_only_products:
+        _insert_product(product, "v1")
 
     for publisher in sorted(v2_publishers):
         _insert_publisher(publisher, "v2")
-    for publisher in sorted({_publisher(product) for product in v1_products} - v2_publishers):
+    for publisher in sorted({_publisher(product) for product in v1_only_products}):
         _insert_publisher(publisher, "v1")
 
 

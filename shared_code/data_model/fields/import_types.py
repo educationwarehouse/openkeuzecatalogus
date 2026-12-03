@@ -21,7 +21,7 @@ EXTRA_FIELDS = {
     "ImportMethod": {"_errors": "list[ImportErrorCode]"},
     "ImportProduct": {
         "_errors": "list[ImportErrorCode]",
-        "_source_row": "dict[str, object]",
+        "_source_row": "JsonObject",
         "_source_row_index": "int",
         "_source_row_validation_errors": "list[str]",
         "bundle_product_olids": "list[str]",
@@ -60,6 +60,7 @@ def render_import_payloads() -> str:
         "",
         "import datetime as dt",
         "import typing as t",
+        "from shared_code.data_model.constants import JsonObject, ProductTieredPricing",
         "from shared_code.modules.scrapers.errors import ImportErrorCode",
         "",
     ]

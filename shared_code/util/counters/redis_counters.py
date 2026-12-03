@@ -46,6 +46,27 @@ class RedisCounters:
         """Return the running total of a summed counter."""
         return float(self.client.get(key) or 0.0)
 
+    def totals(self, keys: t.Iterable[str]) -> dict[str, float]:
+        """Read numeric counters together in one round trip."""
+        names = list(keys)
+        if not names:
+            return {}
+
+        values = self.client.mget(names)
+        return {name: float(value or 0.0) for name, value in zip(names, values, strict=True)}
+
+    def distinct_counts(self, keys: t.Iterable[str]) -> dict[str, int]:
+        """Read separate distinct counters in one pipelined round trip."""
+        names = list(keys)
+        if not names:
+            return {}
+
+        pipe = self.client.pipeline(transaction=False)
+        for name in names:
+            pipe.pfcount(name)
+
+        return {name: int(value or 0) for name, value in zip(names, pipe.execute(), strict=True)}
+
     def keys_matching(self, pattern: str) -> t.Iterator[str]:
         """Yield every stored key matching a glob."""
         for raw in self.client.scan_iter(match=pattern, count=SCAN_BATCH):

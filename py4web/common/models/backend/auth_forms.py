@@ -6,7 +6,7 @@ from py4web.utils.auth import DefaultAuthForms
 from py4web.utils.form import Form
 from pydal.objects import Row
 from yatl import CAT, DIV
-from yatl.helpers import A
+from yatl.helpers import TAGGER, A
 
 from common.models.redirects import find_next
 from py4web import URL, redirect, request
@@ -19,9 +19,15 @@ from shared_code.data_model.validators.is_existing_sso_account import (
 )
 from shared_code.services import Applogger
 from shared_code.util.email import normalize_email_for_lookup
+from shared_code.util.env.site_access import SiteAccess
+
+from ... import settings
 
 if t.TYPE_CHECKING:
     from common.models.backend.auth_cls import AppAuth
+
+INVITATION_ONLY_NOTE = "Deze omgeving is alleen toegankelijk op uitnodiging."
+INVITATION_ONLY_ERROR = f"{INVITATION_ONLY_NOTE} Gebruik het e-mailadres waarop je bent uitgenodigd."
 
 
 class LoggingAuthForms(DefaultAuthForms):
@@ -105,7 +111,27 @@ class LoggingAuthForms(DefaultAuthForms):
             top_buttons = self.login_buttons()  # rebuild oauth plugin buttons
             result.structure.insert(0, DIV(top_buttons["combined_div"]))
 
+        if settings.SITE_ACCESS is SiteAccess.MEMBERS:
+            self._show_invitation_only(result)
+
         return result
+
+    def _show_invitation_only(self, form: Form) -> None:
+        """Replace the sign-up button on a members-only site; invitation links still reach registration."""
+        # py4web's Param declares its keys at runtime, so item access keeps the type checker informed
+        sidecar = [
+            item
+            for item in form.param["sidecar"]
+            # yatl's A is a tag factory, not a class: compare the rendered tag name instead
+            if not (isinstance(item, TAGGER) and item.name == "a" and str(item["_href"] or "").endswith("/register"))
+        ]
+        sidecar.append(DIV(INVITATION_ONLY_NOTE, _class="okl-auth-invitation-only"))
+        form.param["sidecar"] = sidecar
+
+        # py4web already built (and cached) the form HTML with the old sidecar; rebuild it,
+        # including the SSO buttons it inserts on top, like the login-error branch above does
+        form.cached_helper = None
+        form.structure.insert(0, DIV(self.login_buttons()["combined_div"]))
 
     def _is_invalid_login_error(self, errors: AnyDict) -> bool:
         """Return whether form errors represent generic invalid credentials."""
@@ -138,6 +164,10 @@ class LoggingAuthForms(DefaultAuthForms):
         result = super().register(model=model)
         if not isinstance(result, Form):
             return result
+
+        if settings.SITE_ACCESS is SiteAccess.MEMBERS:
+            result.param["sidecar"].insert(0, DIV(INVITATION_ONLY_NOTE, _class="okl-auth-invitation-only"))
+            result.cached_helper = None  # rebuild in case py4web already rendered the sidecar
 
         if result.errors.get("email") != SSO_REGISTERED_ACCOUNT_ERROR:
             return result

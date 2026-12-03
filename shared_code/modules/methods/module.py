@@ -5,7 +5,7 @@ import typing as t
 from endow import Domain
 from typedal import PaginatedRows, QueryBuilder, TypedRows
 
-from shared_code.data_model import AnyDict, Method, MethodEd, Product, Supplier
+from shared_code.data_model import AnyDict, Method, MethodEd, Product, Supplier, TrackedLinkEntityKind
 from shared_code.data_model.fields import public_readable_fields, public_readable_values
 from shared_code.data_model.validators.is_uuid import is_uuid
 from shared_code.infra.database.policy import TypeDALPolicyMixin
@@ -25,7 +25,7 @@ if t.TYPE_CHECKING:
 
 
 class MethodBackend(Domain, TypeDALPolicyMixin[Method]):
-    """Method business flows and RBAC orchestration."""
+    """Method operations and RBAC access checks."""
 
     db: DatabaseContext
     auth: AuthContext
@@ -35,6 +35,11 @@ class MethodBackend(Domain, TypeDALPolicyMixin[Method]):
     products: ProductBackend
     visions: VisionBackend
     caching: CacheService
+
+    @property
+    def entity_kind(self) -> TrackedLinkEntityKind:
+        """The catalogue kind this domain loads public records for."""
+        return "method"
 
     @staticmethod
     def public_method_base_query() -> QueryBuilder[Method]:
@@ -51,6 +56,10 @@ class MethodBackend(Domain, TypeDALPolicyMixin[Method]):
                 *public_readable_fields(Supplier),
             )
         return builder
+
+    def public_record(self, gid: str) -> Method | None:
+        """Return one method while the public catalogue shows it."""
+        return self.public_method_query(preselect_public=False).where(Method.gid == gid).first()
 
     @staticmethod
     def _with_public_relations(builder: QueryBuilder[Method]) -> QueryBuilder[Method]:

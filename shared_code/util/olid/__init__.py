@@ -10,6 +10,12 @@ from is_isbn.is_isbn import is_isbn
 from slugify import slugify
 
 OLID_PATTERN = re.compile(r"olid://(?:isbn|ean|https|unregistered)/[A-Za-z0-9._~:/?@!$&()*+,;=%-]+#[0-9a-f]{4}")
+ISBN_KEY_PATTERN = re.compile(r"[0-9][0-9 -]*[0-9]")
+
+
+def looks_like_isbn(key: str) -> bool:
+    """Accept only digit keys with ISBN separators, so names and UUIDs never become ISBN OLIDs."""
+    return ISBN_KEY_PATTERN.fullmatch(key) is not None and is_isbn(key)
 
 
 def is_valid_olid(value: str) -> bool:
@@ -31,7 +37,7 @@ def generate(prefix: str, key: str | t.Any) -> str:
             hier_part = uri.scheme
             path = uri.path
         query = parse_qs(uri.query)
-    elif is_isbn(uri.path):
+    elif looks_like_isbn(uri.path):
         hier_part = "isbn"
         path = "".join(filter(str.isdigit, str(key)))
     else:

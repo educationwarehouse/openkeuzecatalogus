@@ -27,6 +27,7 @@ from shared_code.data_model import (
     VisionEd,
 )
 from shared_code.data_model.constants import (
+    ROLE_ACCEPTANCE,
     ROLE_ADMIN,
     ROLE_BOARD,
     ROLE_LOCATION,
@@ -34,6 +35,7 @@ from shared_code.data_model.constants import (
     ROLE_SCHOOL,
     ROLE_SUPPLIER,
     ROLE_USER,
+    ProductTieredPricing,
 )
 from shared_code.data_model.setup import define_tables
 from shared_code.infra.database import DatabaseContext as TypeDAL
@@ -375,6 +377,7 @@ def _seed_rbac_roles(db: TypeDAL) -> AuthRbac:
     rbac.add_group(ROLE_LOCATION, "Vestigingen", [organisation["object_id"]], allow_existing=True)
     rbac.add_group(ROLE_SUPPLIER, "Suppliers", [], allow_existing=True)
     rbac.add_group(ROLE_ADMIN, "Admins", [], allow_existing=True)
+    rbac.add_group(ROLE_ACCEPTANCE, "Acceptatietesters", [ROLE_USER], allow_existing=True)
     db.commit()
     return rbac
 
@@ -592,9 +595,15 @@ def product_factory(db_per_file: TypeDAL) -> t.Iterator[t.Callable[..., ProductE
         composition: str = "single",
         description: str | None = None,
         recommended_price: float | None = None,
+        recommended_price_excl: float | None = None,
+        tiered_pricing: ProductTieredPricing | None = None,
         tto: bool | None = None,
         subjects: list[str] | None = None,
         product_family_name: str | None = None,
+        physical_digital_mix: str | None = None,
+        digital_folio_mix: list[str] | None = None,
+        more_information: str | None = None,
+        specific_access_urls: list[str] | None = None,
     ) -> ProductEd:
         row = ProductEd.insert(
             supplier_gid=supplier_gid,
@@ -606,9 +615,15 @@ def product_factory(db_per_file: TypeDAL) -> t.Iterator[t.Callable[..., ProductE
             composition=composition,
             description=description,
             recommended_price=recommended_price,
+            recommended_price_excl=recommended_price_excl,
+            tiered_pricing=tiered_pricing,
             tto=tto,
             subjects=subjects or [],
             product_family_name=product_family_name,
+            physical_digital_mix=physical_digital_mix,
+            digital_folio_mix=digital_folio_mix,
+            more_information=more_information,
+            specific_access_urls=specific_access_urls or [],
         )
         assert row is not None
         db_per_file.commit()

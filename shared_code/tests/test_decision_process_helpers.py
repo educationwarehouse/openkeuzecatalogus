@@ -1,6 +1,6 @@
 """Tests for decision-process schoolyear helpers."""
 
-import datetime as dt
+from shared_code.util.time import display_today
 
 from shared_code.modules.decision_processes.helpers import (
     calculate_current_schoolyear,
@@ -12,7 +12,7 @@ from shared_code.modules.decision_processes.helpers import (
 
 def test_schoolyear_helpers_return_the_upcoming_schoolyear() -> None:
     """The upcoming schoolyear follows the academic year containing today."""
-    today = dt.date.today()
+    today = display_today()
     current_start_year = today.year if today.month >= 8 else today.year - 1
     next_start_year = current_start_year + 1
 

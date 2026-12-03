@@ -19,9 +19,10 @@ class BrowserData(t.TypedDict):
     team_name: str
     search_term: str
     material_names: list[str]
+    product_gids: list[str]
 
 
-type BrowserScenario = t.Literal["process", "overview", "catalog", "material", "package"]
+type BrowserScenario = t.Literal["process", "overview", "catalog", "material", "package", "compare", "tiered_pricing"]
 
 
 class BrowserDataLoader(t.Protocol):

@@ -1,5 +1,56 @@
 # CHANGELOG
 
+## 03-12-2026
+
+### Features
+
+#### Catalogus, prijzen en linktracking
+
+- Productgegevens uitgebreid met basisprijs exclusief btw en Edu-V-staffelprijzen (naar schoolgrootte of besteld aantal), inclusief leesbare weergave en validatie
+- Edu-V-levervarianten voorzien van Nederlandse labels, uitleg en bestelwijze (via school of particulier)
+- Anonieme klikregistratie toegevoegd voor uitgaande links vanuit de catalogus, vergelijkingspagina’s en navigatie via een interne doorverwijsroute, met onderscheid tussen hoofdlink en fallback naar preview of demo
+- Budgetfilter gecorrigeerd voor ontbrekende prijzen versus prijzen vanaf € 0, en zoekplaatsvervangers in de catalogus verduidelijkt
+- Terugnavigatie op detailpagina’s uitgebreid met behoud van het catalogusoverzicht en de actieve filters
+
+#### Acceptatieomgeving, toegang en beheer
+
+- Installatieprofielen en ondersteuning voor acceptatieomgevingen (`ACC`) toegevoegd, met configureerbare sitetoegang (`public`, `login`, `members`), een vaste acceptatiebanner, `[ACC]`-paginatitels en uitsluiting van zoekmachines
+- Rol ‘Acceptatietesters’ toegevoegd voor uitnodigingsgebaseerde toegang zonder datarechten, en rollenoverzichten uitgebreid met directe en overgeërfde rollen
+- Ondersteuning toegevoegd om de publieke omgeving zonder de private Keuzecanvas-app te draaien, waarbij bijbehorende routes, navigatie en beheerschermen automatisch worden verborgen
+- Persistente feature flags toegevoegd die per verzoek worden uitgelezen zonder herstart van de applicatie
+- Excel-export toegevoegd voor visies uit keuzeprocessen per organisatie
+- Visiebeheer uitgebreid met directe links naar gekoppelde producten, methoden en aanbieders in plaats van alleen een OLID
+- Zoekranking en globale beheerzoekfunctie verbeterd met betere overeenkomstscores, ondersteuning voor lege velden bij uitsluittermen en relevantere voorvertoningen
+- Beheergrids uitgebreid met Nederlandse pagineringsteksten en ondersteuning voor begrensde of ongetelde paginering
+
+#### Edu-V-koppeling en importverwerking
+
+- OAuth 2.0-authenticatie (`private_key_jwt`) toegevoegd voor beveiligde Edu-V-aanbiedersendpoints, inclusief publicatie van publieke sleutels via `/.well-known/jwks.json`, instelbare token-URL en client-ID per aanbieder en automatische tokenvernieuwing bij gepagineerde imports
+- CSV-import voor catalogusdeelname uitgebreid met meerdere Edu-V-naamvarianten per aanbieder en extra leveringsvelden (`aanleverroute`, `verwacht_zichtbaar`, `leidende_bron`)
+- Geüploade Edu-V-bestanden na bevestiging asynchroon via de achtergrondqueue verwerkt, met live voortgangsstatus en detectie van vastgelopen taken
+- Overgeslagen producten en methoden met duidelijke redenen gegroepeerd vastgelegd en inzichtelijk gemaakt in importoverzichten
+- Dubbele Kennisnet-uitgevers (ongeacht hoofdletters en spaties) automatisch gedetecteerd met waarschuwing, zodat één aanbieder de import uitvoert
+- Edu-V-dashboardrapportage bijgewerkt zodat producten zonder beschikbaarheid een catalogusstatus krijgen en foutregels op aanbiedersnaam worden getoond
+
+### Internals
+
+#### Database, betrouwbaarheid en performance
+
+- Bijwerken van `_model`-tabellen omgezet naar incrementele synchronisatie (`sync_effdt_model_rows`), zodat imports gelijktijdige leesverzoeken niet meer blokkeren
+- Containers, PostgreSQL en standaardwaarden voor tijdstempelkolommen gestandaardiseerd op UTC, met consistente weergave in Nederlandse tijd in de interface en beheergrids
+- Vakaliassen en e-maildomeinen van aanbieders en organisaties omgezet van pijp-gescheiden tekst naar native PostgreSQL `text[]`-kolommen
+- Trigram-index toegevoegd op audit-evidence voor sneller zoeken op acties en gebruikers
+- Importgeschiedenis en waarschuwingsoverzichten geoptimaliseerd met gepagineerde samenvattingen en tellingen zonder alle onderliggende events te laden
+- Keuzegroep-filteropties voorzien van caching
+- Migratie toegevoegd om onterecht als ISBN geclassificeerde leveranciers-OLID’s te corrigeren
+
+#### Ontwikkeltooling, kwaliteit en documentatie
+
+- Setup- en beheercommando’s uitgebreid voor installatieprofielen, Edu-V-certificaatbeheer en visie-exports
+- Projectspecifieke lintregels (`EW004`–`EW008`), gebundelde Ruff- en Prettier-controles en Sigrid-configuratie toegevoegd; afhankelijkheden en SBOM bijgewerkt
+- Testdekking uitgebreid voor linktracking, sitetoegang, Edu-V-authenticatie, staffelprijzen, array-migraties, feature flags, beheergrids en imports
+- Architectuur-, deployment- en ontwikkeldocumentatie bijgewerkt en aangevuld voor linktracking en acceptatieomgevingen
+
 ## 12-11-2026
 
 ### Features

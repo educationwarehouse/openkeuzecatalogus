@@ -2,6 +2,7 @@
 
 import datetime as dt
 import typing as t
+from functools import partial
 
 from pydal.validators import IS_IN_SET
 from typedal import Ref, TypeDAL, relationship
@@ -10,7 +11,7 @@ from typedal.types import Validator
 
 from shared_code.data_model.constants import MATERIAL_TYPES, PROCESS_STAGES, PROS_AND_CONS_TYPES
 from shared_code.data_model.fields import OptionalUUIDField, UUIDReferenceField
-from shared_code.data_model.fields.list_values import possible_list_values
+from shared_code.data_model.fields.list_values import cached_list_values
 from shared_code.data_model.mixins.search import SearchMixin
 from shared_code.data_model.tables.base import BaseTable, EffdtTable
 from shared_code.data_model.validators.is_in_set_fixed import IS_IN_SET_FIXED
@@ -18,6 +19,7 @@ from shared_code.util.lists import new_list
 
 if t.TYPE_CHECKING:
     from shared_code.data_model import AuthUser, Organisation  # noqa: F401 - used in relationship
+    from shared_code.infra.database import DatabaseContext
 
 
 class DecisionTeamEd(EffdtTable):
@@ -40,11 +42,15 @@ class DecisionTeamEd(EffdtTable):
         super().__on_define__(db)
         cls.name.label = "Naam van de Vakgroep"
 
+        # lazy sets: the options follow the products instead of freezing at definition time
+        context = t.cast("DatabaseContext", db)
+
         cls.courses.requires = t.cast(
             list[Validator],
             [
                 IS_IN_SET_FIXED(
-                    possible_list_values(Product.subjects, where=Product.available != "verwijderd"), multiple=True
+                    partial(cached_list_values, context, Product.subjects, where=Product.available != "verwijderd"),
+                    multiple=True,
                 )
             ],
         )
@@ -52,7 +58,8 @@ class DecisionTeamEd(EffdtTable):
             list[Validator],
             [
                 IS_IN_SET_FIXED(
-                    possible_list_values(Product.levels, where=Product.available != "verwijderd"), multiple=True
+                    partial(cached_list_values, context, Product.levels, where=Product.available != "verwijderd"),
+                    multiple=True,
                 )
             ],
         )
@@ -60,7 +67,8 @@ class DecisionTeamEd(EffdtTable):
             list[Validator],
             [
                 IS_IN_SET_FIXED(
-                    possible_list_values(Product.level_x_year, where=Product.available != "verwijderd"), multiple=True
+                    partial(cached_list_values, context, Product.level_x_year, where=Product.available != "verwijderd"),
+                    multiple=True,
                 )
             ],
         )

@@ -3,8 +3,13 @@
 <!-- @formatter:off -->
 [[
 from py4web import request
+from common.settings import SITE_FEATURES as okl_site_features
 from shared_code.util.page_metadata import page_metadata
 page_meta = page_metadata(request.path, globals().get("title"))
+if okl_site_features.site_access.requires_login():
+    # a login-only install (such as acceptance) must never end up in search results
+    page_meta["robots"] = "noindex, nofollow"
+pass
 
 if "STATIC" not in locals():
     def STATIC(folder, filename, app_name=None, **kwargs):
@@ -23,7 +28,7 @@ pass
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>[[block layout_title]][[=page_meta["title"]]][[end]]</title>
+    <title>[[if okl_site_features.is_acceptatie:]][ACC] [[pass]][[block layout_title]][[=page_meta["title"]]][[end]]</title>
     <meta name="description" content="[[=page_meta['description']]]">
     <meta name="robots" content="[[=page_meta['robots']]]">
     <link rel="canonical" href="[[=page_meta['canonical']]]">
@@ -43,6 +48,12 @@ pass
     <meta name="twitter:description" content="[[=page_meta['description']]]">
     <meta name="twitter:image" content="[[=page_meta['image']]]">
     <meta name="twitter:image:alt" content="Open Keuzecatalogus Leermiddelen met twee studenten die samen leren">
+    [[# Every app shares the favicon; with hx-boost head-support, a page without these links would drop the icon. ]]
+    <link rel="icon" type="image/png" sizes="96x96" href="[[=STATIC('favicon', 'favicon-96x96.png', app_name='_default')]]">
+    <link rel="icon" type="image/svg+xml" href="[[=STATIC('favicon', 'favicon.svg', app_name='_default')]]">
+    <link rel="shortcut icon" href="[[=STATIC('favicon', 'favicon.ico', app_name='_default')]]">
+    <link rel="apple-touch-icon" sizes="180x180" href="[[=STATIC('favicon', 'apple-touch-icon.png', app_name='_default')]]">
+    <link rel="manifest" href="[[=STATIC('favicon', 'site.webmanifest', app_name='_default')]]">
     [[block app_assets]]
     [[# Shared Bootstrap/widgets live in the root (_default) app, also for private/admin pages. ]]
     <link rel="stylesheet" href="[[=STATIC('css', 'bundled-latest.css', app_name='_default')]]">
@@ -70,6 +81,11 @@ window.on_okl_ready = (callback) => {
 </head>
 <body class="edwh-messagebus" data-bs-theme="light" hx-ext="head-support" hx-boost="true" hx-history="false">
 <div id="okl-page-status" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+[[if okl_site_features.is_acceptatie:]]
+<div class="okl-environment-banner" role="note">
+    <strong>Acceptatieomgeving</strong> · Dit is niet de productieomgeving. Gegevens en wijzigingen hier zijn alleen bedoeld om te testen.
+</div>
+[[pass]]
 <div id="okl-navigation-progress" class="okl-navigation-progress" hx-preserve role="progressbar" aria-label="Pagina laden" hidden></div>
 
 

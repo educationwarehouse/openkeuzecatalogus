@@ -14,9 +14,14 @@ from shared_code.data_model import (
     DecisionTeamEd,
     Method,
     MethodEd,
+    Supplier,
     SupplierEd,
 )
-from shared_code.migrations.migration_support.olid import backfill_collision_resistant_olids_v1
+from shared_code.migrations.migration_support.olid import (
+    backfill_collision_resistant_olids_v1,
+    replace_isbn_supplier_olids_v1,
+    unregistered_supplier_olid_v1,
+)
 from shared_code.util.olid import generate, generate_supplier_olid
 
 
@@ -99,3 +104,34 @@ def test_backfill_preserves_method_olids_without_source_key(
     assert Method.where(Method.olid == legacy_olid).first_or_fail().gid == method.gid
     assert DecisionMaterialSelection.where(id=selection.id).first_or_fail().olid == legacy_olid
     assert any(legacy_olid in record.getMessage() for record in caplog.records)
+
+
+def test_supplier_olids_misread_as_isbn_get_unregistered_versions(
+    migrated_db_per_file: None, db_per_file: TypeDAL
+) -> None:
+    """Suppliers whose GID passed as an ISBN keep their GID and history but get the unregistered OLID."""
+    assert migrated_db_per_file is None
+    gid = "a5fc3fcf-c74c-4b92-bcba-12ebbff8043b"
+    isbn_olid = "olid://isbn/5374492128043#a658"
+    supplier = SupplierEd.insert(
+        gid=gid,
+        name="Didier FLE",
+        olid=isbn_olid,
+        email_domains=[f"{uuid.uuid4().hex}.example.test"],
+        endpoint_type="none",
+        status_visions="compleet",
+    )
+    assert supplier is not None
+    unaffected = _supplier(f"Unaffected Supplier {uuid.uuid4().hex[:8]}")
+    db_per_file.commit()
+
+    replaced = replace_isbn_supplier_olids_v1(db_per_file)
+    db_per_file.commit()
+
+    expected_olid = "olid://unregistered/supplier/a5fc3fcf-c74c-4b92-bcba-12ebbff8043b#a31b"
+    assert replaced == 1
+    assert unregistered_supplier_olid_v1(gid) == expected_olid
+    assert generate_supplier_olid(gid) == expected_olid
+    assert Supplier.where(gid=gid).first_or_fail().olid == expected_olid
+    assert SupplierEd.where(SupplierEd.gid == gid, SupplierEd.olid == isbn_olid).exists()
+    assert Supplier.where(gid=unaffected.gid).first_or_fail().olid == unaffected.olid

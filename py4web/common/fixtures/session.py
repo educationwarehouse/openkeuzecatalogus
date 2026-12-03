@@ -1,8 +1,8 @@
 """Session helpers used across the py4web app."""
 
+import datetime as dt
 import time
 import typing as t
-from datetime import timedelta
 
 from ombott.request_pkg.errors import BodyParsingError
 
@@ -27,7 +27,7 @@ class PoppableSession(Session):
         for name, value in metadata.items():
             object.__setattr__(self, name, value)
 
-    def __init__(self, absolute_expiration: int = int(timedelta(days=30).total_seconds()), **kwargs: t.Any) -> None:
+    def __init__(self, absolute_expiration: int = int(dt.timedelta(days=30).total_seconds()), **kwargs: t.Any) -> None:
         """Limit authenticated sessions independently of sliding expiration."""
         super().__init__(**kwargs)
         self._set_metadata(absolute_expiration=absolute_expiration)

@@ -6,9 +6,14 @@ import typing as t
 from typedal import TypedRows
 from yayarl import URL
 
-from shared_code.data_model.tables import ImporterRun, ImporterRunEvent, KennisnetCoverageStatus, Supplier
+from shared_code.data_model.tables import (
+    ImporterRunEvent,
+    KennisnetCoverageStatus,
+    Supplier,
+    SupplierEd,
+)
 from shared_code.modules.scrapers.abs import AbstractImporter
-from shared_code.modules.scrapers.eduv import EduVFileVersion, fetch_eduv_products
+from shared_code.modules.scrapers.eduv import EduVFileVersion, fetch_eduv_products, normalize_publisher_name
 from shared_code.modules.scrapers.eduv.json_import import EduVPayloadImporter
 from shared_code.modules.scrapers.errors import ImportWarningCode
 from shared_code.modules.scrapers.kennisnet import KENNISNET_CATALOGUE_BASE_URL
@@ -20,7 +25,6 @@ from shared_code.modules.scrapers.types import (
     ImportStats,
     JsonObject,
 )
-from shared_code.util.lists import uniq
 
 KENNISNET_IMPORTER_TYPES = ("edu-v-kennisnet-v1", "edu-v-kennisnet-v2")
 
@@ -42,6 +46,31 @@ def kennisnet_eduv_version(endpoint_type: str) -> EduVFileVersion:
     if endpoint_type not in KENNISNET_IMPORTER_TYPES:
         raise ValueError(f"Unknown Kennisnet importer type: {endpoint_type}")
     return t.cast(EduVFileVersion, endpoint_type.rsplit("-", maxsplit=1)[-1])
+
+
+def conflicting_kennisnet_publisher_supplier(
+    endpoint_type: str,
+    publisher: str,
+    excluding_gid: str | None = None,
+) -> Supplier | None:
+    """Return another supplier of this Kennisnet type whose publisher filter would claim the same rows.
+
+    The importer only imports into the oldest of such suppliers and skips the others, so the admin
+    form prevents new ones before saving.
+    """
+    normalized_publisher = normalize_publisher_name(publisher)
+    if endpoint_type not in KENNISNET_IMPORTER_TYPES or not normalized_publisher:
+        return None
+
+    query = Supplier.endpoint_type == endpoint_type
+    if excluding_gid:
+        query &= Supplier.gid != excluding_gid
+
+    for supplier in Supplier.where(query).select(Supplier.gid, Supplier.name, Supplier.endpoint_publisher):
+        if normalize_publisher_name(supplier.endpoint_publisher or "") == normalized_publisher:
+            return supplier
+
+    return None
 
 
 class KennisnetCatalogueImporter(AbstractImporter):
@@ -67,6 +96,7 @@ class KennisnetCatalogueImporter(AbstractImporter):
         self.products: list[ImportProduct] | None = None
         self.methods: list[ImportMethod] | None = None
         self.selected_supplier_names: dict[str, str] = {}
+        self.product_olids_by_supplier: dict[str, set[str]] = {}
         self.progress_event_gid: str | None = None
 
     @classmethod
@@ -94,21 +124,37 @@ class KennisnetCatalogueImporter(AbstractImporter):
         self.report("Saving methods and products")
         return self.methods or []
 
-    def sync_images_to_cdn(self) -> CdnImageUploadStats:
+    def _supplier_image_olids(self, supplier_gid: str, product_olids: set[str] | None) -> set[str] | None:
+        """Narrow the imported OLIDs to one supplier, so its image query only lists its own products.
+
+        `None` keeps the base behaviour of checking every product of the supplier.
+        """
+        if product_olids is None:
+            return None
+
+        return self.product_olids_by_supplier.get(supplier_gid, set()) & product_olids
+
+    def sync_images_to_cdn(self, product_olids: set[str] | None = None) -> CdnImageUploadStats:
         """Synchronize images for each selected supplier after the aggregate import."""
         if self.supplier_gid:
-            return super().sync_images_to_cdn()
+            return super().sync_images_to_cdn(product_olids=product_olids)
 
         stats = CdnImageUploadStats()
         try:
             for supplier_number, selected_supplier_gid in enumerate(self.selected_supplier_gids, start=1):
-                self.supplier_gid = selected_supplier_gid
                 supplier_name = self.selected_supplier_names.get(selected_supplier_gid, selected_supplier_gid)
+                supplier_product_olids = self._supplier_image_olids(selected_supplier_gid, product_olids)
+                if supplier_product_olids is not None and not supplier_product_olids:
+                    self._update_image_progress(supplier_number)
+                    self.report(f"No imported products for {supplier_name}; skipping images")
+                    continue
+
+                self.supplier_gid = selected_supplier_gid
                 self.report(
                     f"Uploading images for supplier {supplier_number}/"
                     f"{len(self.selected_supplier_gids)}: {supplier_name}"
                 )
-                supplier_stats = super().sync_images_to_cdn()
+                supplier_stats = super().sync_images_to_cdn(product_olids=supplier_product_olids)
                 for field in dc.fields(stats):
                     setattr(stats, field.name, getattr(stats, field.name) + getattr(supplier_stats, field.name))
                 self._update_image_progress(supplier_number)
@@ -148,22 +194,7 @@ class KennisnetCatalogueImporter(AbstractImporter):
     def after_methods_and_products_import(self, stats: ImportStats) -> None:
         """Expose completed catalogue counts while CDN uploads continue."""
         assert self.run_gid, "The import run should be created before methods and products finish importing"
-        ImporterRun.where(ImporterRun.gid == self.run_gid).update(phase="images")
-        self.progress_event_gid = ImporterRunEvent.insert(
-            run_gid=self.run_gid,
-            event_type="progress",
-            metric="live",
-            entity_type="import",
-            value=0,
-            details={
-                "methods_seen": stats.methods.seen,
-                "methods_issues": stats.methods.issues,
-                "products_seen": stats.products.seen,
-                "products_issues": stats.products.issues,
-                "image_suppliers_total": len(self.selected_supplier_gids),
-            },
-        ).gid
-        self.db.commit()
+        self.start_image_progress(stats, image_suppliers_total=len(self.selected_supplier_gids))
 
     def after_run_logged(self, run_gid: str, stats: ImportStats | None) -> None:
         """Persist the publisher coverage snapshot alongside this importer run."""
@@ -177,10 +208,6 @@ class KennisnetCatalogueImporter(AbstractImporter):
                 details=dict(observation),
             )
         self.db.commit()
-
-    def report(self, message: str) -> None:
-        """Print one concise progress update for the queue worker log."""
-        print(f"[{self.source}] {message}", flush=True)
 
     def _update_image_progress(self, supplier_number: int) -> None:
         assert self.progress_event_gid, "The image progress event should exist before image uploads report progress"
@@ -207,9 +234,8 @@ class KennisnetCatalogueImporter(AbstractImporter):
         if self.products is not None and self.methods is not None:
             return
 
-        suppliers = self._selected_suppliers()
         local_suppliers = Supplier.select(orderby=Supplier.name).collect()
-        self._validate_supplier_configuration(suppliers)
+        suppliers = self._without_redundant_suppliers(self._selected_suppliers())
         self.selected_supplier_gids = {supplier.gid for supplier in suppliers if supplier.gid}
         self.selected_supplier_names = {
             supplier.gid: supplier.name or supplier.gid for supplier in suppliers if supplier.gid
@@ -249,25 +275,35 @@ class KennisnetCatalogueImporter(AbstractImporter):
                 local_suppliers=local_suppliers,
             )
 
+            rows_by_normalized_publisher: dict[str, list[JsonObject]] = {}
+            for publisher_name, publisher_rows in rows_by_publisher.items():
+                rows_by_normalized_publisher.setdefault(normalize_publisher_name(publisher_name), []).extend(
+                    publisher_rows
+                )
+
             for supplier in version_suppliers:
                 publisher = (supplier.endpoint_publisher or "").strip()
-                if publisher not in rows_by_publisher:
+                supplier_rows = rows_by_normalized_publisher.get(normalize_publisher_name(publisher))
+                if supplier_rows is None:
                     self._warn_import(
                         warning_code=ImportWarningCode.EDUV_PUBLISHER_MISSING,
                         message=f"Kennisnet uitgever {publisher!r} voor leverancier {supplier.name!r} ontbreekt; "
                         "bestaande leermiddelen blijven behouden.",
                     )
                     continue
-                self.report(f"Normalizing {supplier.name}: {len(rows_by_publisher.get(publisher, []))} rows")
-                if publisher in rows_by_publisher and supplier.gid:
+                self.report(f"Normalizing {supplier.name}: {len(supplier_rows)} rows")
+                if supplier.gid:
                     self.matched_supplier_gids.add(supplier.gid)
                 payload_importer = EduVPayloadImporter(
-                    payload={"products": rows_by_publisher.get(publisher, [])},
+                    payload={"products": supplier_rows},
                     version=version,
                     supplier_gid=supplier.gid,
                 )
                 supplier_products = payload_importer.fetch_products()
                 products.extend(supplier_products)
+                self.product_olids_by_supplier.setdefault(supplier.gid, set()).update(
+                    str(olid) for product in supplier_products if (olid := product.get("olid"))
+                )
                 methods.extend(payload_importer.fetch_methods())
                 self._report_supplier_warnings(payload_importer, supplier)
                 validation_errors = payload_importer.validation_errors()
@@ -287,10 +323,15 @@ class KennisnetCatalogueImporter(AbstractImporter):
     ) -> None:
         """Snapshot the local coverage of every publisher returned by Kennisnet."""
         for publisher, publisher_rows in rows_by_publisher.items():
+            normalized_publisher = normalize_publisher_name(publisher)
             matches = [
                 supplier
                 for supplier in local_suppliers
-                if publisher == supplier.name or publisher == supplier.endpoint_publisher
+                if normalized_publisher
+                in (
+                    normalize_publisher_name(supplier.name or ""),
+                    normalize_publisher_name(supplier.endpoint_publisher or ""),
+                )
             ]
             self.publisher_observations.append(
                 KennisnetPublisherObservation(
@@ -323,22 +364,69 @@ class KennisnetCatalogueImporter(AbstractImporter):
             return KennisnetCoverageStatus.UNKNOWN
 
     @staticmethod
-    def _validate_supplier_configuration(suppliers: t.Iterable[Supplier]) -> None:
-        publishers_by_type: dict[str, list[str]] = {}
+    def _kept_suppliers_by_publisher() -> dict[tuple[str, str], Supplier]:
+        """Pick one supplier per Kennisnet type and normalized publisher: the oldest one.
+
+        Kennisnet can list one publisher under several spellings, and a local supplier may exist
+        for each. Matching ignores case and extra spaces, so they all claim the same rows; only
+        one of them may import them. Age is just a stable tie-break so the same supplier keeps
+        the rows on every run: the earliest effective date wins, then the first inserted row.
+        """
+        suppliers = (
+            Supplier.where(Supplier.endpoint_type.belongs(KENNISNET_IMPORTER_TYPES))
+            .select(Supplier.gid, Supplier.name, Supplier.endpoint_type, Supplier.endpoint_publisher)
+            .collect()
+        )
+        first_effdt = SupplierEd.effdt.min()
+        first_id = SupplierEd.id.min()
+        age_by_gid = {
+            str(row[SupplierEd.gid]): (row[first_effdt], row[first_id])
+            for row in SupplierEd.where(SupplierEd.gid.belongs([supplier.gid for supplier in suppliers]))
+            .select(SupplierEd.gid, first_effdt, first_id, groupby=SupplierEd.gid)
+            .execute()
+        }
+
+        kept: dict[tuple[str, str], Supplier] = {}
+        for supplier in sorted(suppliers, key=lambda supplier: age_by_gid[supplier.gid]):
+            publisher_key = (str(supplier.endpoint_type), normalize_publisher_name(supplier.endpoint_publisher or ""))
+            if publisher_key[1]:
+                kept.setdefault(publisher_key, supplier)
+
+        return kept
+
+    def _without_redundant_suppliers(self, suppliers: t.Iterable[Supplier]) -> list[Supplier]:
+        """Drop suppliers whose publisher, ignoring case and extra spaces, belongs to an older supplier.
+
+        Each dropped supplier gets a warning saying which supplier imports its rows instead.
+        """
+        kept_by_publisher = self._kept_suppliers_by_publisher()
+
+        selected: list[Supplier] = []
         for supplier in suppliers:
             publisher = (supplier.endpoint_publisher or "").strip()
             if not publisher:
                 raise ValueError(f"Kennisnet supplier {supplier.name!r} has no publisher filter configured.")
-            publishers_by_type.setdefault(supplier.endpoint_type, []).append(publisher)
 
-        duplicates = [
-            f"{endpoint_type}: {publisher}"
-            for endpoint_type, publishers in publishers_by_type.items()
-            for publisher in uniq(publishers)
-            if publishers.count(publisher) > 1
-        ]
-        if duplicates:
-            raise ValueError(f"Duplicate Kennisnet publisher filters: {', '.join(duplicates)}")
+            kept = kept_by_publisher.get((str(supplier.endpoint_type), normalize_publisher_name(publisher)))
+            if kept is None or kept.gid == supplier.gid:
+                selected.append(supplier)
+                continue
+
+            self._warn_import(
+                warning_code=ImportWarningCode.EDUV_SUPPLIER_REDUNDANT,
+                message=f"Leverancier {supplier.name!r} gebruikt dezelfde Kennisnet-uitgever als {kept.name!r} "
+                "(hoofdletters en spaties tellen niet mee) en is overgeslagen. "
+                f"{kept.name!r} krijgt alle leermiddelen van deze uitgever. "
+                f"Draai eerst de import van {kept.name!r} (of een volledige Kennisnet-import), zodat de leermiddelen "
+                f"naar {kept.name!r} verhuizen, en archiveer daarna {supplier.name!r} via Admin → Leveranciers. "
+                "Eerder archiveren archiveert ook de huidige leermiddelen en gekoppelde visies van "
+                f"{supplier.name!r}.",
+                supplier_gid=supplier.gid,
+                supplier_name=supplier.name,
+                entity_type="supplier",
+            )
+
+        return selected
 
     def _rows_by_publisher(self, rows: list[JsonObject]) -> dict[str, list[JsonObject]]:
         grouped: dict[str, list[JsonObject]] = {}
@@ -359,5 +447,6 @@ __all__ = [
     "KENNISNET_CATALOGUE_BASE_URL",
     "KENNISNET_IMPORTER_TYPES",
     "KennisnetCatalogueImporter",
+    "conflicting_kennisnet_publisher_supplier",
     "kennisnet_eduv_version",
 ]

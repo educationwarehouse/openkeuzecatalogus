@@ -13,7 +13,7 @@ import redis as redis_lib
 from shared_code.data_model import DynamicSort, MethodEd, Product, ProductEd, Supplier
 from shared_code.data_model.mixins.effdt import ed_restore_by_id
 from shared_code.data_model.setup import define_tables
-from shared_code.infra.database import DatabaseContext, rebuild_model
+from shared_code.infra.database import DatabaseContext, sync_model
 from shared_code.modules.auth import AuthAdapter
 from shared_code.modules.products import ProductBackend
 from shared_code.services.caching import (
@@ -752,7 +752,7 @@ def test_rebuild_invalidates_whole_table_without_clearing_other_tables(
     for gid in ("first", "second"):
         caching.store_entry(gid, caching.dumps(gid), {TableDep("product", gid=gid)}, ttl=300)
     caching.store_entry("supplier", caching.dumps("keep"), {TableDep("supplier")}, ttl=300)
-    rebuild_model(db_per_file, "product", caching=caching)
+    sync_model(db_per_file, "product", caching=caching)
     assert not caching.load_entry("first")[0]
     assert not caching.load_entry("second")[0]
     assert caching.load_entry("supplier")[0]

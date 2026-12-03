@@ -15,6 +15,29 @@ def test_generate_olid_from_bare_isbn_uses_isbn_scheme() -> None:
     assert generate("product", "978-1-4028-9462-6") == "olid://isbn/9781402894626#91b6"
 
 
+def test_generate_olid_keeps_isbn_scheme_for_separated_isbns() -> None:
+    """ISBN-10 and ISBN-13 keys keep the same OLID with or without hyphens and spaces."""
+    assert generate("product", "9781402894626") == "olid://isbn/9781402894626#91b6"
+    assert generate("product", "978 1 4028 9462 6") == "olid://isbn/9781402894626#91b6"
+    assert generate("product", "0306406152") == "olid://isbn/0306406152#4e18"
+    assert generate("product", "0-306-40615-2") == "olid://isbn/0306406152#4e18"
+
+
+def test_generate_olid_ignores_isbn_digits_hidden_in_other_keys() -> None:
+    """Keys with letters stay unregistered even when their digits form a valid ISBN."""
+    seeded_single = generate("product", "fae425ccecc44b298abfa58ba4adbd8e-single-3")
+    seeded_package = generate("product", "fae425ccecc44b298abfa58ba4adbd8e-package-3")
+
+    assert seeded_single == "olid://unregistered/product/fae425ccecc44b298abfa58ba4adbd8e-single-3#b94b"
+    assert seeded_package == "olid://unregistered/product/fae425ccecc44b298abfa58ba4adbd8e-package-3#9b76"
+    assert generate("method", "didier fle:thema's maatschappijleer max 2023-2024 3, 4").startswith(
+        "olid://unregistered/method/"
+    )
+    assert generate_supplier_olid("a5fc3fcf-c74c-4b92-bcba-12ebbff8043b") == (
+        "olid://unregistered/supplier/a5fc3fcf-c74c-4b92-bcba-12ebbff8043b#a31b"
+    )
+
+
 def test_generate_olid_for_unregistered_values_and_supplier_wrapper() -> None:
     """Non-URL values should fall back to the unregistered namespace."""
     assert generate("supplier", "abc123") == "olid://unregistered/supplier/abc123#588f"

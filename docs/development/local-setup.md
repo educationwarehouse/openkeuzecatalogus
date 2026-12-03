@@ -60,6 +60,25 @@ Bootstrap URL behavior:
     - Verified users are matched to suppliers and organisations by email domain during login and email verification.
 - You can set these values either by answering prompts in `edwh setup` or by editing `.env` directly.
 
+## Edu-V Client Certificates
+
+For real certificates, extract the PEM delivery and run:
+
+```bash
+edwh local.install-eduv-certificate --directory "/path/to/extracted-folder"
+edwh up
+```
+
+This installs `shared_keys/eduv/real.key` and `real.crt`, updates `.env`, and archives the placeholder.
+Without real certificates, ONT/TEST generate a placeholder unless `EDUV_GENERATE_PLACEHOLDER_CERTIFICATE=0`.
+
+The public keys are published at `https://<domain>/.well-known/jwks.json`; register this URL as our `jwks_uri` with Edu-V
+and with each supplier's authorization server. Only ONT/TEST publish the self-signed placeholder; ACC, DEMO and PRD
+only publish CA-issued (PKIoverheid) certificates, so their JWKS stays empty until a real certificate is installed.
+
+Each supplier's authorization server assigns its own client id; per Edu-V this is preferably not our OIN.
+Set it as "Edu-V client-ID" next to the "Edu-V token-URL" on the supplier in the admin.
+
 ## Preflight Checklist (First Run)
 
 - Docker daemon is running.

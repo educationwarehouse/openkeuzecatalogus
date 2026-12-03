@@ -113,6 +113,7 @@ class ActivationPeriod(BaseModel):
 
 class DeliveryType(StrEnum):
     school_all = 'school-all'
+    school_admin = 'school-admin'
     school_studies = 'school-studies'
     school_subjects = 'school-subjects'
     school_groups = 'school-groups'

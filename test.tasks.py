@@ -1,5 +1,6 @@
 """Tasks for running containerized test suites and coverage reporting."""
 
+import datetime as dt
 import errno
 import fcntl
 import importlib.util
@@ -16,14 +17,12 @@ import typing as t
 import uuid
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from copy import copy
-from datetime import UTC, datetime
 from pathlib import Path
 from textwrap import dedent
 from urllib.parse import urlsplit
 
 import edwh.tasks
 import termcolor._types
-from dotenv import load_dotenv
 from edwh import DOCKER_COMPOSE
 from edwh.tasks import OutputMode
 from ewok import Context, Task, task
@@ -32,7 +31,7 @@ from invoke.exceptions import UnexpectedExit
 from tabulate import tabulate
 from termcolor import cprint
 
-from tasks import StateOfDevelopment
+from tasks import state_of_development_from_dotenv
 
 type AnyDict = dict[str, t.Any]
 
@@ -50,9 +49,21 @@ TEST_MIGRATE_SEED_BASE_URL = "file:///data/seeding"
 LOAD_TEST_DURATION_PATTERN = re.compile(r"(?:\d+|(?:\d+h)?(?:\d+m)?(?:\d+s)?)")
 LOAD_TEST_DURATION_VALUES_PATTERN = re.compile(r"\d+")
 
-load_dotenv()
 
-DEFAULT_EXITFIRST = os.getenv("STATE_OF_DEVELOPMENT", "").upper() == "ONT"
+def env_setting(key: str) -> str | None:
+    """Read a setting from the process environment, falling back to `.env` without exporting it.
+
+    edwh imports every `*.tasks.py` on each invocation, so loading `.env` into `os.environ` here
+    would leak stale values such as SCHEMA_VERSION into every `docker compose` call, where shell
+    variables take precedence over the `.env` file that `edwh up` has just updated.
+    """
+    if key in os.environ:
+        return os.environ[key]
+
+    return edwh.tasks.read_dotenv().get(key)
+
+
+DEFAULT_EXITFIRST = (env_setting("STATE_OF_DEVELOPMENT") or "").upper() == "ONT"
 
 
 class TestRunOutput:
@@ -93,7 +104,7 @@ def record_test_run(c: Context) -> t.Generator[Path]:
     log_dir = Path(tempfile.mkdtemp(prefix=f"edwh-test-{run_gid}-"))
     metadata = {
         "gid": run_gid,
-        "started_at": datetime.now(UTC).isoformat(),
+        "started_at": dt.datetime.now(dt.UTC).isoformat(),
         "cwd": str(Path.cwd()),
         "argv": sys.argv,
         "status": "running",
@@ -119,16 +130,16 @@ def record_test_run(c: Context) -> t.Generator[Path]:
                 else:
                     metadata["status"] = "ok"
     finally:
-        metadata["finished_at"] = datetime.now(UTC).isoformat()
+        metadata["finished_at"] = dt.datetime.now(dt.UTC).isoformat()
         metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
         print(f"Test run {run_gid} ({metadata['status']}): {log_dir}")
 
 
 def enabled_test_optimizations() -> set[str]:
     """Resolve explicit optimizations, defaulting to RAM and templates only on ONT."""
-    configured = os.environ.get("TEST_OPTIMIZATIONS")
+    configured = env_setting("TEST_OPTIMIZATIONS")
     if configured is None:
-        if os.environ.get("STATE_OF_DEVELOPMENT", "").strip().upper() == "ONT":
+        if (env_setting("STATE_OF_DEVELOPMENT") or "").strip().upper() == "ONT":
             return {"ram", "template"}
         else:
             return set()
@@ -144,8 +155,8 @@ def enabled_test_optimizations() -> set[str]:
 
 def ram_compose_files() -> list[str]:
     """Keep the files Compose loads by default, which explicit -f flags would otherwise replace."""
-    if configured := os.environ.get("COMPOSE_FILE"):
-        files = configured.split(os.environ.get("COMPOSE_PATH_SEPARATOR", os.pathsep))
+    if configured := env_setting("COMPOSE_FILE"):
+        files = configured.split(env_setting("COMPOSE_PATH_SEPARATOR") or os.pathsep)
     else:
         files = ["docker-compose.yml"]
         if Path("docker-compose.override.yml").exists():
@@ -239,7 +250,7 @@ class CoverageReport(t.TypedDict, total=False):
 
 def is_productie() -> bool:
     """Return whether the current environment is configured as production."""
-    return StateOfDevelopment.from_env().is_productie()
+    return state_of_development_from_dotenv().is_productie()
 
 
 def deny_in_productie() -> None:
@@ -430,7 +441,7 @@ def clear_mock_inbox(c: Context) -> None:
 
 def default_pytest_args() -> list[str]:
     """Extra pytest args from env, applied to each pytest-backed `go-*` task."""
-    configured = os.getenv("PYTEST_DEFAULT_ARGS", "").strip()
+    configured = (env_setting("PYTEST_DEFAULT_ARGS") or "").strip()
     return shlex.split(configured) if configured else ["-s"]
 
 
@@ -867,7 +878,10 @@ def coverage_args(
 @contextmanager
 def restore_database_after_tests(c: Context) -> t.Generator[None]:
     """Run tests against disposable PostgreSQL storage and remove it afterwards."""
-    volume_name = f"{os.environ['PROJECT']}_postgres_data_test_run"
+    if not (project := env_setting("PROJECT")):
+        raise KeyError("PROJECT must be configured in the environment or .env to name the test database volume.")
+
+    volume_name = f"{project}_postgres_data_test_run"
     os.environ["POSTGRES_DATA_NAME"] = volume_name
     try:
         yield
@@ -936,12 +950,16 @@ def default_testing_env() -> AnyDict:
         "ERROR_SIGNAL_BACKEND": "mock",
         # names postgres so the gated cache-table migration registers and runs
         "CACHE_BACKEND": "postgres",
+        "ENTREE_ENABLED": "1",
         "ENTREE_FAKE": "1",
         "ENTREE_CLIENT_ENDPOINT": "http://py4web:8000/auth/entree_mock_authorize",
         "PYTEST_MOCK_EMAIL_DOMAIN": "pytest-mock.local",
         "AI_PROVIDER": "disabled",  # once feature actually available: "mock"
         "AUTO_APPROVE_AND_LOGIN_AFTER_REGISTRATION": "0",
         "KENNISNET_CATALOGUE_BASE_URL": "https://kennisnet.invalid",  # prevent spamming real api by accident
+        # the suite tests a public install with the private app, whatever profile the local .env has
+        "SITE_ACCESS": "public",
+        "PRIVATE_APP_ENABLED": "1",
     }
 
 

@@ -31,6 +31,7 @@ from yatl.helpers import BUTTON
 from common.models import backend
 from py4web import HTTP, URL, redirect, request
 from shared_code.data_model import AnyDict
+from shared_code.data_model.representers import dutch_date
 from shared_code.util.html import convert_attrs
 
 from .actions import GridActionButton, post_action_form
@@ -124,9 +125,8 @@ class Grid:
 
     FORMATTERS_BY_TYPE = {
         "boolean": lambda value: INPUT(_type="checkbox", _checked=value, _disabled="disabled") if value else "",
-        "datetime": lambda value: (
-            value.strftime("%d-%m-%Y %H:%M:%S") if isinstance(value, dt.datetime) else value or ""
-        ),
+        # naive datetimes from the database are UTC; show them in Amsterdam time like `represent=dutch_date` does
+        "datetime": dutch_date,
         "time": lambda value: value.strftime("%H:%M:%S") if isinstance(value, dt.time) else value or "",
         "date": lambda value: value.strftime("%d-%m-%Y") if isinstance(value, dt.date) else value or "",
         "list:string": lambda value: ", ".join(str(x) for x in value) if value else "",
@@ -165,6 +165,8 @@ class Grid:
         footer_elements: GridHeaderFooterElements = None,
         # deprecated
         fields: GridColumns = None,
+        count_cap: int | None = None,
+        count_matches: bool = True,
     ) -> None:
         """Grid is a searchable/sortable/pageable grid.
 
@@ -189,7 +191,14 @@ class Grid:
         :param auto_process: True/False - automatically process the sql for the form - if False, user is
                               responsible for calling process().
         :param T: optional pluralize object
+        :param count_cap: Optional positive match-count cap. Above it, show a lower bound and previous/next links.
+                          Limits counted matches, not the rows scanned to find them.
+        :param count_matches: With count_cap, False skips the count query and derives next-page navigation from
+                              one extra fetched row. Use it for searches that cannot stop scanning early.
         """
+        if count_cap is not None and (isinstance(count_cap, bool) or not isinstance(count_cap, int) or count_cap < 1):
+            raise ValueError("count_cap must be a positive integer or None")
+
         if path in (None, "", "index"):
             fullpath = request.fullpath.rstrip("/")
             if path == "index":
@@ -224,6 +233,8 @@ class Grid:
             pre_action_buttons=pre_action_buttons,
             post_action_buttons=post_action_buttons,
             rows_per_page=rows_per_page,
+            count_cap=count_cap,
+            count_matches=count_matches,
             include_action_button_text=include_action_button_text,
             search_button_text=search_button_text,
             formstyle=formstyle,
@@ -260,6 +271,8 @@ class Grid:
         self.rows: Rows | None = None
         self.tablename = None
         self.total_number_of_rows = 0
+        self.count_is_capped = False
+        self.has_next_page = False
         self.use_tablename = self.is_join()
         self.formatters: dict[str, t.Callable[[Row], dict[str, str]]] = {}
         self.formatters_by_type = copy.copy(Grid.FORMATTERS_BY_TYPE)
@@ -511,35 +524,10 @@ class Grid:
             if self.param.groupby:
                 select_params["groupby"] = self.param.groupby
 
-            if self.param.groupby:
-                #  need groupby fields in select to get proper count
-                self.total_number_of_rows = len(db(query).select(*self.param.groupby, **select_params))
-            elif self.param.left:
-                # TODO: maybe this can be made more efficient
-                self.total_number_of_rows = len(db(query).select(db[self.tablename].id, **select_params))
+            if self.param.count_cap is not None:
+                self._select_with_count_cap(query, select_params)
             else:
-                self.total_number_of_rows = db(query).count()
-
-            #  if at a high page number and then filter causes less records to be displayed, reset to page 1
-            if (self.current_page_number - 1) * self.param.rows_per_page > self.total_number_of_rows:
-                self.current_page_number = 1
-
-            if self.total_number_of_rows > self.param.rows_per_page:
-                self.page_start = self.param.rows_per_page * (self.current_page_number - 1)
-                self.page_end = self.page_start + self.param.rows_per_page
-                select_params["limitby"] = (self.page_start, self.page_end)
-            else:
-                self.page_start = 0
-                if self.total_number_of_rows > 1:
-                    self.page_start = 1
-                self.page_end = self.total_number_of_rows
-
-            # get the data
-            self.rows = db(query).select(*self.needed_fields, **select_params)
-
-            self.number_of_pages = self.total_number_of_rows // self.param.rows_per_page
-            if self.total_number_of_rows % self.param.rows_per_page > 0:
-                self.number_of_pages += 1
+                self._select_with_exact_count(query, select_params)
 
         if (
             self.param.pre_action_buttons
@@ -549,6 +537,97 @@ class Grid:
             or self.param.post_action_buttons
         ):
             self.param.columns.append(Column("", self.make_action_buttons, td_class_style="grid-td-buttons"))
+
+    def _capped_match_count(self, query: Query, select_params: AnyDict) -> int:
+        """Count an unordered subquery bounded at one row above the cap."""
+        count_params = {key: value for key, value in select_params.items() if key in {"left", "groupby"}}
+        subquery = (
+            self.db(query)
+            .nested_select(
+                Expression(self.db, "1", type="integer").with_alias("counted_row"),
+                limitby=(0, self.param.count_cap + 1),
+                orderby_on_limitby=False,
+                **count_params,
+            )
+            .with_alias("grid_count")
+        )
+        count_expression = subquery["counted_row"].count()
+        count_row = self.db().select(count_expression).first()
+        assert count_row is not None, "A capped aggregate count must return one row, even when no records match"
+        return count_row[count_expression]
+
+    def _select_with_count_cap(self, query: Query, select_params: AnyDict) -> None:
+        """Select a page with a capped (or skipped) count and one extra row for navigation."""
+        count = None
+        if self.param.count_matches:
+            count = self._capped_match_count(query, select_params)
+            self.count_is_capped = count > self.param.count_cap
+            self.total_number_of_rows = min(count, self.param.count_cap)
+
+        self.current_page_number = max(1, self.current_page_number)
+        self.page_start = (self.current_page_number - 1) * self.param.rows_per_page
+        if count is not None and not self.count_is_capped and self.page_start >= count:
+            self.current_page_number = 1
+            self.page_start = 0
+
+        select_params["limitby"] = (self.page_start, self.page_start + self.param.rows_per_page + 1)
+        rows = t.cast(Rows, self.db(query).select(*self.needed_fields, **select_params))
+        if not rows and self.current_page_number > 1:
+            self.current_page_number = 1
+            self.page_start = 0
+            select_params["limitby"] = (0, self.param.rows_per_page + 1)
+            rows = t.cast(Rows, self.db(query).select(*self.needed_fields, **select_params))
+
+        self.has_next_page = len(rows) > self.param.rows_per_page
+        self.rows = t.cast(Rows, rows[: self.param.rows_per_page])
+        self.page_end = self.page_start + len(self.rows)
+
+        if count is None and not self.rows:
+            self.number_of_pages = 0
+        elif count is None:
+            # without a count, the extra row tells whether more matches exist; the last page reveals the total
+            self.count_is_capped = self.has_next_page
+            self.total_number_of_rows = self.page_end
+            self.number_of_pages = self.current_page_number + int(self.has_next_page)
+        elif self.count_is_capped:
+            self.number_of_pages = self.current_page_number + int(self.has_next_page)
+        else:
+            self.number_of_pages = (count + self.param.rows_per_page - 1) // self.param.rows_per_page
+
+    def _select_with_exact_count(self, query: Query, select_params: AnyDict) -> None:
+        """Select a page using the exact matching-row total."""
+        db = self.db
+        if self.param.groupby:
+            #  need groupby fields in select to get proper count
+            self.total_number_of_rows = len(db(query).select(*self.param.groupby, **select_params))
+        elif self.param.left:
+            assert self.tablename is not None, "A joined grid count requires the primary table to be resolved"
+            row_count = db[self.tablename].id.count()
+            count_row = db(query).select(row_count, left=self.param.left).first()
+            assert count_row is not None, "An aggregate count must return one row, even when no records match"
+            self.total_number_of_rows = count_row[row_count]
+        else:
+            self.total_number_of_rows = db(query).count()
+
+        #  if at a high page number and then filter causes less records to be displayed, reset to page 1
+        if (self.current_page_number - 1) * self.param.rows_per_page > self.total_number_of_rows:
+            self.current_page_number = 1
+
+        if self.total_number_of_rows > self.param.rows_per_page:
+            self.page_start = self.param.rows_per_page * (self.current_page_number - 1)
+            self.page_end = self.page_start + self.param.rows_per_page
+            select_params["limitby"] = (self.page_start, self.page_end)
+        else:
+            self.page_start = 0
+            if self.total_number_of_rows > 1:
+                self.page_start = 1
+            self.page_end = self.total_number_of_rows
+
+        self.rows = db(query).select(*self.needed_fields, **select_params)
+
+        self.number_of_pages = self.total_number_of_rows // self.param.rows_per_page
+        if self.total_number_of_rows % self.param.rows_per_page > 0:
+            self.number_of_pages += 1
 
     def iter_pages(
         self,
@@ -1033,6 +1112,21 @@ class Grid:
 
     def _make_table_pager(self) -> HTMLElement:
         pager = DIV(**self.param.grid_class_style.get("grid-pagination"))
+        if self.count_is_capped:
+            links = []
+            if self.current_page_number > 1:
+                links.append((self.current_page_number - 1, self.T("Previous")))
+            if self.has_next_page:
+                links.append((self.current_page_number + 1, self.T("Next")))
+
+            for page_number, label in links:
+                page_query = self.query_parms | {"page": page_number}
+                attrs = self.attributes_plugin.link(url=URL(self.endpoint, "select", vars=page_query))
+                pager.append(
+                    A(label, **self.param.grid_class_style.get("grid-pagination-button"), _role="button", **attrs)
+                )
+            return pager
+
         previous_page_number = None
         for page_number in self.iter_pages(self.current_page_number, self.number_of_pages):
             pager_query_parms = dict(self.query_parms)
@@ -1082,6 +1176,9 @@ class Grid:
 
                 if isinstance(element, str):
                     html.append(XML(element))
+                elif isinstance(element, HTMLElement):
+                    # already rendered, e.g. a drill-down filter button with its own onclick
+                    grid_header.append(element)
                 elif callable(element):
                     grid_header.append(element())
                 else:
@@ -1138,7 +1235,14 @@ class Grid:
         footer = DIV(**self.param.grid_class_style.get("grid-footer"))
 
         row_count = DIV(**self.param.grid_class_style.get("grid-info"))
-        (
+        if self.param.count_cap is not None and self.rows:
+            total = str(self.total_number_of_rows)
+            if self.count_is_capped:
+                total = f"{max(self.total_number_of_rows, self.page_end)}+"
+            row_count.append(
+                str(self.T("Displaying rows %s thru %s of %s")) % (self.page_start + 1, self.page_end, total)
+            )
+        elif self.number_of_pages > 0:
             row_count.append(
                 str(self.T("Displaying rows %s thru %s of %s"))
                 % (
@@ -1147,15 +1251,16 @@ class Grid:
                     self.total_number_of_rows,
                 )
             )
-            if self.number_of_pages > 0
-            else row_count.append(self.T("No rows to display"))
-        )
+        else:
+            row_count.append(self.T("No rows to display"))
         footer.append(row_count)
 
         if self.param.footer_elements and len(self.param.footer_elements) > 0:
             for element in self.param.footer_elements:
                 if isinstance(element, str):
                     footer.append(XML(element))
+                elif isinstance(element, HTMLElement):
+                    footer.append(element)
                 elif callable(element):
                     footer.append(element())
                 else:

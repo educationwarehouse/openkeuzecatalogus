@@ -1,9 +1,11 @@
 """Fixture that exposes a cache-busting `STATIC` helper to yatl templates."""
 
 import os
+import typing as t
 from pathlib import Path
 
 from py4web.core import Fixture, request
+from py4web.utils.url_signer import URLSigner
 
 from py4web import URL
 from shared_code.data_model import AnyDict
@@ -11,6 +13,17 @@ from shared_code.data_model import AnyDict
 # py4web sets PY4WEB_APPS_FOLDER on startup; fall back to this package's sibling `apps`
 # directory so the fixture also works outside a served request (tests, shell).
 APPS_FOLDER = Path(os.environ.get("PY4WEB_APPS_FOLDER") or Path(__file__).parents[2] / "apps")
+
+
+class URLOptions(t.TypedDict, total=False):
+    """Keyword options accepted by py4web's `URL` helper."""
+
+    vars: AnyDict
+    hash: str | None
+    scheme: bool | str | None
+    signer: URLSigner | None
+    use_appname: bool | None
+    static_version: str | None
 
 
 class StaticHash(Fixture):
@@ -26,7 +39,9 @@ class StaticHash(Fixture):
         """Return the app handling the current request."""
         return getattr(request, "app_name", "_default")
 
-    def url_with_hash(self, folder: str, filename: str, app_name: str | None = None, **kwargs: object) -> str:
+    def url_with_hash(
+        self, folder: str, filename: str, app_name: str | None = None, **kwargs: t.Unpack[URLOptions]
+    ) -> str:
         """Build a static URL for the requested app with a `hash` query parameter.
 
         Example: `STATIC("css", "bundled-latest.css")`

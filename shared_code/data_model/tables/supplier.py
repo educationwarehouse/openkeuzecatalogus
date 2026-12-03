@@ -11,9 +11,10 @@ from typedal.types import OpRow
 
 from shared_code.data_model.constants import ROLE_SUPPLIER
 from shared_code.data_model.constants.catalog import PARTICIPATION_LABELS
+from shared_code.data_model.fields import TextArrayField, UUIDReferenceField
 from shared_code.data_model.mixins.search import SearchMixin
 from shared_code.data_model.representers.lists import comma_separated
-from shared_code.data_model.tables.base import EffdtTable
+from shared_code.data_model.tables.base import BaseTable, EffdtTable
 from shared_code.util.olid import generate_supplier_olid
 
 if t.TYPE_CHECKING:
@@ -92,8 +93,7 @@ class SupplierEd(EffdtTable):
         ),
     )
 
-    email_domains = TypedField(
-        list[str],
+    email_domains = TextArrayField(
         label="Email Domeinen",
         comment="Gebruikt voor automatische rol-toekenning",
         represent=comma_separated,
@@ -137,6 +137,30 @@ class SupplierEd(EffdtTable):
         public=False,
     )
 
+    endpoint_token_url = TypedField(
+        str | None,
+        # the signed client assertion is sent here, so never over plain HTTP
+        requires=IS_EMPTY_OR(
+            IS_URL(
+                error_message="Vul een geldige HTTPS-URL in; een token-URL via http:// is niet toegestaan",
+                allowed_schemes=["https"],
+                prepend_scheme="https",
+            )
+        ),
+        label="Edu-V token-URL",
+        comment="Alleen invullen als de leverancier een Edu-V token vereist (OAuth private_key_jwt), "
+        "bijvoorbeeld: https://leverancier.nl/oauth2/token",
+        public=False,
+    )
+
+    endpoint_client_id = TypedField(
+        str | None,
+        label="Edu-V client-ID",
+        comment="De client-ID die de leverancier voor ons heeft geregistreerd (niet ons OIN), "
+        "bijvoorbeeld: eduv-openkeuzecatalogus. Verplicht als er een token-URL is ingevuld.",
+        public=False,
+    )
+
     @classmethod
     def __on_define__(cls, db: TypeDAL) -> None:
         """Generate supplier OLIDs before inserts when none was supplied."""
@@ -161,3 +185,18 @@ class SupplierEd(EffdtTable):
 
 class Supplier(SupplierEd, SearchMixin, search_fields=("name", "gid", "olid")):
     """Current supplier model view."""
+
+
+class SupplierParticipation(BaseTable):
+    """Columns from the catalogue participation import that Supplier doesn't store.
+
+    One row per supplier. Each import overwrites it, so it keeps no history.
+    """
+
+    supplier_gid = UUIDReferenceField(label="Aanbieder", required=True, unique=True)
+    official_name = TypedField(str, length=255, label="Officiële naam")
+    edu_v_names = TextArrayField(label="Edu-V-namen", represent=comma_separated)
+    delivery_route = TypedField(str, length=255, label="Aanleverroute")
+    expected_visibility = TypedField(str, length=255, label="Verwacht zichtbaar")
+    leading_source = TypedField(str, length=255, label="Leidende bron")
+    imported_by = TypedField(str, length=255, label="Geïmporteerd door")

@@ -1,12 +1,14 @@
 """TypeDAL table definitions for applog persistence."""
 
-from datetime import datetime
+import datetime as dt
 
 from typedal import relationship
 from typedal.fields import TypedField
 
 from shared_code.data_model.fields.uuid import OptionalUUIDField
+from shared_code.data_model.representers import dutch_date
 from shared_code.data_model.tables.base import TableWithGid
+from shared_code.util.time import utcnow
 
 
 class Evidence(TableWithGid):
@@ -20,7 +22,7 @@ class Evidence(TableWithGid):
 class Signal(TableWithGid):
     """Normalized applog signal events."""
 
-    ts = TypedField(datetime, default=datetime.now)
+    ts = TypedField(dt.datetime, default=utcnow, represent=dutch_date)
     name = TypedField(str, required=True)
     source = TypedField(str, required=True, length=40)
     session_gid = OptionalUUIDField()
@@ -36,7 +38,7 @@ class Signal(TableWithGid):
 class CountsPerMinute(TableWithGid):
     """Aggregated applog counts over minute buckets."""
 
-    ts = TypedField(datetime, default=datetime.now)
+    ts = TypedField(dt.datetime, default=utcnow)
     name = TypedField(str, required=True)
     evidence_id = TypedField(int)
     evidence_gid = OptionalUUIDField()

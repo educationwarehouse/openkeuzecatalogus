@@ -12,8 +12,10 @@ from shared_code.data_model import (
     Membership,
     Organisation,
     RecursiveMembers,
+    RecursiveMemberships,
     Supplier,
 )
+from shared_code.data_model.constants import ROLE_ACCEPTANCE, ROLE_ADMIN, ROLE_USER
 from shared_code.data_model.constants.organisation import ORG_TYPE_LABELS
 from shared_code.modules.auth.module import InviteCandidate
 
@@ -28,6 +30,107 @@ class UserOrganisationMembership(t.TypedDict):
 
 
 DEFAULT_MEMBER_LEVELS = 1
+
+# Roles an admin may grant to a user directly. Organisation, supplier and school roles are not
+# listed: people get those through membership of an organisation or supplier.
+GRANTABLE_ROLES = (ROLE_ADMIN, ROLE_ACCEPTANCE)
+
+
+class UserRole(t.TypedDict):
+    """One role identity, as listed on a user's roles page."""
+
+    gid: str
+    email: str
+    label: str
+
+
+def grantable_roles() -> list[UserRole]:
+    """Return the role identities admins may grant or revoke, in `GRANTABLE_ROLES` order."""
+    rows = Identity.where(Identity.email.belongs(GRANTABLE_ROLES)).select(
+        Identity.object_id,
+        Identity.email,
+        Identity.firstname,
+        Identity.fullname,
+    )
+    roles = {
+        row.email: UserRole(gid=row.object_id, email=row.email, label=row.fullname or row.firstname or row.email)
+        for row in rows
+    }
+
+    return [roles[email] for email in GRANTABLE_ROLES if email in roles]
+
+
+class UserRoleMembership(t.TypedDict):
+    """One group a user belongs to, directly or through another group."""
+
+    gid: str
+    email: str
+    label: str
+    direct: bool
+    # for inherited groups: the name of the direct group it comes through
+    via: str | None
+
+
+def _group_gids_reached_from(group_gid: str) -> list[str]:
+    """Return the groups one group belongs to, directly or further up."""
+    return (
+        RecursiveMemberships.where(RecursiveMemberships.root == group_gid)
+        .where(RecursiveMemberships.object_type == "group")
+        .where(RecursiveMemberships.object_id != group_gid)
+        .column(RecursiveMemberships.object_id)
+    )
+
+
+def all_user_roles(user_gid: str) -> list[UserRoleMembership]:
+    """Return every group a user belongs to: direct ones first, then inherited ones with their source.
+
+    `users@internal` is left out, since every account has it.
+    """
+    direct_gids = set(Membership.where(Membership.subject == user_gid).column(Membership.member_of))
+    rows = (
+        RecursiveMemberships.where(RecursiveMemberships.root == user_gid)
+        .where(RecursiveMemberships.object_type == "group")
+        .where(RecursiveMemberships.email != ROLE_USER)
+        .select(orderby=(RecursiveMemberships.level, RecursiveMemberships.fullname))
+        .collect()
+    )
+
+    # The view is a `UNION ALL`, so a group reached along several paths appears once per path.
+    # Rows come ordered by level, so the first one per group is the closest.
+    unique_rows = {}
+    for row in rows:
+        unique_rows.setdefault(row.object_id, row)
+    rows = list(unique_rows.values())
+
+    labels = {row.object_id: row.fullname or row.firstname or row.email or row.object_id for row in rows}
+
+    via: dict[str, str] = {}
+    for row in rows:
+        if row.object_id not in direct_gids:
+            continue
+
+        for inherited_gid in _group_gids_reached_from(row.object_id):
+            via.setdefault(inherited_gid, labels[row.object_id])
+
+    roles = [
+        UserRoleMembership(
+            gid=row.object_id,
+            email=row.email or "",
+            label=labels[row.object_id],
+            direct=row.object_id in direct_gids,
+            via=None if row.object_id in direct_gids else via.get(row.object_id),
+        )
+        for row in rows
+    ]
+
+    return sorted(roles, key=lambda role: (not role["direct"], role["label"].casefold()))
+
+
+def direct_user_roles(user_gid: str) -> list[UserRole]:
+    """Return the grantable roles one user holds through a direct membership row."""
+    member_of_gids = set(Membership.where(Membership.subject == user_gid).column(Membership.member_of))
+
+    return [role for role in grantable_roles() if role["gid"] in member_of_gids]
 
 
 def _member_query(group_gid: str, max_level: int) -> Query:

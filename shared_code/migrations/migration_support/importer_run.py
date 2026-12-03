@@ -174,3 +174,88 @@ class EduVDashboardReportV1(ViewMigrationManager):
         self.db.executesql("""
         DROP VIEW IF EXISTS eduv_dashboard_report_v1;
         """)
+
+
+# noinspection PyPep8Naming
+class EduVDashboardReportV2(ViewMigrationManager):
+    """Report every product's catalogue status and name error rows after their platform supplier."""
+
+    uses = (ProductModelWithPrio_V1, SupplierModelWithPrio_V1)
+    replaces = EduVDashboardReportV1
+
+    since = "fix_edu_v_dashboard_catalogue_status_20261116_002"
+
+    def up(self) -> None:
+        """Create the dashboard view with a status for products without availability."""
+        # A product with a NULL availability is in the catalogue, so only 'verwijderd' is out of delivery.
+        # An error row gets the name of the active supplier that lists its publisher as an Edu-V name.
+        # If several suppliers list it, the row keeps the publisher as-is instead of appearing once per supplier.
+        # `normalized_name_v1` compares names like the importer: without case, accents, spaces or punctuation.
+        self.db.executesql("""
+        CREATE VIEW eduv_dashboard_report_v1 AS
+        WITH latest_run AS (
+            SELECT DISTINCT ON (source, supplier_name)
+                   gid
+              FROM importer_run
+             ORDER BY source, supplier_name, id DESC
+        ),
+        failed_row AS (
+            SELECT run_event.details -> 'error_details' -> 'source_row' AS source_row,
+                   run_event.details -> 'error_details' -> 'messages'    AS error_message
+              FROM importer_run_event run_event
+              JOIN latest_run latest ON latest.gid = run_event.run_gid
+             WHERE run_event.entity_gid IS NULL
+               AND run_event.details -> 'error_details' -> 'source_row' IS NOT NULL
+        ),
+        publisher_supplier AS (
+            SELECT normalized_name_v1(edu_v_name) AS publisher_key,
+                   min(supplier.name)             AS supplier_name
+              FROM supplier_participation participation
+              JOIN supplier_model supplier ON supplier.gid = participation.supplier_gid
+             CROSS JOIN unnest(participation.edu_v_names) AS edu_v_name
+             GROUP BY publisher_key
+            HAVING count(DISTINCT supplier.gid) = 1
+        )select
+            product.gid   as product_gid,
+            product.isbn  as product_id,
+            product.name  as product_name,
+            supplier.name as supplier_name,
+            case
+                when supplier.endpoint_type = 'edu-v-kennisnet-v1' then 'v1'
+                when supplier.endpoint_type = 'edu-v-kennisnet-v2' then 'v2'
+                when supplier.endpoint_type = 'edu-v' then
+                    case
+                        when supplier.endpoint_base_url ~* '(^|[^a-z0-9])v1([^0-9]|$)'
+                         and supplier.endpoint_base_url ~* '(^|[^a-z0-9])v2([^0-9]|$)' then 'ambigu'
+                        when supplier.endpoint_base_url ~* '(^|[^a-z0-9])v1([^0-9]|$)' then 'v1'
+                        when supplier.endpoint_base_url ~* '(^|[^a-z0-9])v2([^0-9]|$)' then 'v2'
+                        else 'onbekend'
+                    end
+            end as "edu-v-versie",
+            case
+                when product.available = 'verwijderd' then 'uit-aanlevering'
+                else 'in-catalogus'
+            end as "catalogus-status",
+            null as error_message
+        from product_model product
+        join supplier_model supplier on product.supplier_gid = supplier.gid
+        union all
+        SELECT
+               product.gid                                                                   AS product_gid,
+               failed.source_row ->> 'productId'                                             AS product_id,
+               failed.source_row ->> 'name'                                                  AS product_name,
+               COALESCE(publisher_supplier.supplier_name, failed.source_row ->> 'publisher') AS supplier_name,
+               null                                                                          AS "edu-v-versie",
+               'niet-in-catalogus'                                                           AS "catalogus-status",
+               failed.error_message
+          FROM failed_row failed
+          LEFT JOIN product_model product ON product.isbn = failed.source_row ->> 'productId'
+          LEFT JOIN publisher_supplier
+            ON publisher_supplier.publisher_key = normalized_name_v1(failed.source_row ->> 'publisher');
+        """)
+
+    def down(self) -> None:
+        """Drop the dashboard view before recreating it."""
+        self.db.executesql("""
+        DROP VIEW IF EXISTS eduv_dashboard_report_v1;
+        """)

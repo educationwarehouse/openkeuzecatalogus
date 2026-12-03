@@ -3,18 +3,20 @@
 [[okl_navigation_user = okl_navigation_auth.get_user() if okl_navigation_auth else None]]
 [[okl_navigation_label = (okl_navigation_user.full_name if okl_navigation_user else '') or locals().get('user_label') or '']]
 [[okl_navigation_impersonating = okl_navigation_auth.is_impersonating() if okl_navigation_auth else False]]
+[[from common.settings import SITE_FEATURES as okl_site_features]]
+[[okl_navigation_vision = okl_site_features.private_app and bool(okl_navigation_user or okl_navigation_label)]]
 <div class="okl-navigation">
     <nav class="okl-navigation__fallback" aria-label="Hoofdnavigatie">
         <a href="/" [[if okl_navigation['section'] == 'home':]]aria-current="[[=okl_navigation['current']]]"[[pass]]>Home</a>
         <a href="/producten" [[if okl_navigation['section'] == 'catalogue':]]aria-current="[[=okl_navigation['current']]]"[[pass]]>Catalogus</a>
-        [[if okl_navigation_user or okl_navigation_label:]]
+        [[if okl_navigation_vision:]]
         <a href="/private/keuzecanvas" [[if okl_navigation['section'] == 'vision':]]aria-current="[[=okl_navigation['current']]]"[[pass]]>Visie-keuzemodule</a>
         [[pass]]
         <details class="okl-navigation__dropdown">
             <summary>Over het platform</summary>
             <nav aria-label="Over het platform">
                 <a href="/#waarom">Over de Open Keuzecatalogus</a>
-                <a href="https://sivon.nl/over-ons/" target="_blank" rel="noopener noreferrer">Over SIVON<span class="visually-hidden"> (opent in nieuw tabblad)</span></a>
+                <a href="[[=site_link_href('nav.over_sivon', 'nav_desktop')]]" target="_blank" rel="noopener noreferrer nofollow">Over SIVON<span class="visually-hidden"> (opent in nieuw tabblad)</span></a>
                 <a href="/faq" [[if okl_navigation['section'] == 'faq':]]aria-current="[[=okl_navigation['current']]]"[[pass]]>Veelgestelde vragen</a>
                 <a href="/#planning">Volg de ontwikkeling</a>
                 <a href="/#contact">Contact</a>
@@ -68,7 +70,7 @@
                     <span><strong>Catalogus</strong><small>Vind en vergelijk leermiddelen</small></span>
                     <span class="okl-navigation__current">Je bent hier</span>
                 </a>
-                [[if okl_navigation_user or okl_navigation_label:]]
+                [[if okl_navigation_vision:]]
                 <a class="okl-navigation__destination" href="/private/keuzecanvas" [[if okl_navigation['section'] == 'vision':]]aria-current="[[=okl_navigation['current']]]"[[pass]]>
                     <span><strong>Visie-keuzemodule</strong><small>Werk samen aan jullie keuzetraject</small></span>
                     <span class="okl-navigation__current">Je bent hier</span>
@@ -77,7 +79,7 @@
             </nav>
             <nav class="okl-navigation__secondary" aria-label="Over het platform">
                 <a href="/#waarom">Over de Open Keuzecatalogus</a>
-                <a href="https://sivon.nl/over-ons/" target="_blank" rel="noopener noreferrer">Over SIVON<span class="visually-hidden"> (opent in nieuw tabblad)</span></a>
+                <a href="[[=site_link_href('nav.over_sivon', 'nav_mobile')]]" target="_blank" rel="noopener noreferrer nofollow">Over SIVON<span class="visually-hidden"> (opent in nieuw tabblad)</span></a>
                 <a href="/faq" [[if okl_navigation['section'] == 'faq':]]aria-current="[[=okl_navigation['current']]]"[[pass]]>Veelgestelde vragen</a>
                 <a href="/#planning">Volg de ontwikkeling</a>
                 <a href="/#contact">Contact</a>
@@ -111,7 +113,9 @@
                 </nav>
                 [[else:]]
                 <a class="okl-navigation__login" href="/auth/login">Inloggen</a>
+                [[if okl_site_features.private_app:]]
                 <p>Ga verder met jullie keuzetraject.</p>
+                [[pass]]
                 [[pass]]
             </div>
         </div>

@@ -9,7 +9,7 @@ git clone git@github.com:educationwarehouse/onzeleermiddelen-private.git
 cd onzeleermiddelen-private
 uv venv --python 3.14 venv
 . ./venv/bin/activate
-uv pip install '.[dev]'  # use '.' on PRD
+uv pip install .[dev]  # use . on PRD
 edwh setup
 edwh up
 edwh health

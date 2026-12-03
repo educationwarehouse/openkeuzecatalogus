@@ -22,3 +22,17 @@ def test_is_in_set_fixed_validates_multiple_values_and_tolerates_empty_options()
         validator.validate([3])
 
     assert IS_IN_SET_FIXED([], multiple=True).validate(["new-value"]) == ["new-value"]
+
+
+def test_is_in_set_fixed_resolves_a_lazy_set_on_every_validation() -> None:
+    """A callable set is read per validation, and an empty result still tolerates any value."""
+    options: list[str] = []
+    validator = IS_IN_SET_FIXED(lambda: options, multiple=True)
+
+    assert validator.validate(["new-value"]) == ["new-value"]
+
+    options.append("known")
+    assert validator.validate(["known"]) == ["known"]
+
+    with pytest.raises(ValidationError):
+        validator.validate(["unknown"])

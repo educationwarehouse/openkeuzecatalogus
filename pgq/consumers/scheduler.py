@@ -53,7 +53,7 @@ async def main() -> WorkerQueuer:
 
     @pgq.schedule("reconcile_failed_importer_runs_every_minute", "* * * * *")
     async def reconcile_failed_importer_runs_every_minute(_: Schedule) -> None:
-        """Queue importer-owned failure reconciliation on the existing scraper worker."""
+        """Queue a scraper job to update importer reports for failed jobs."""
         with pgq_backend("pgq.schedule_importer_run_reconciliation") as backend:
             await queue_job_async(backend.db, "reconcile_failed_importer_runs", payload={}, dill=True)
 

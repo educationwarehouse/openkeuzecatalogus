@@ -6,7 +6,6 @@ from .error_ticket_helper import (
     ErrorTicketHelper,
     error_ticket_helper,
 )
-from .flag_based_cache import FlagBasedCache
 from .requires_fixture import RequiresFixture
 from .route_stats import RouteStats, RouteStatsFixture, request_signature, route_stats
 from .session import PoppableSession
@@ -17,7 +16,6 @@ __all__ = [
     "CommonHelpers",
     "ContentEditableV2",
     "ErrorTicketHelper",
-    "FlagBasedCache",
     "PoppableSession",
     "RequiresFixture",
     "RouteStats",

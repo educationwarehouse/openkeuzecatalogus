@@ -1,6 +1,7 @@
 """Database table metadata and maintenance helpers."""
 
 import typing as t
+from warnings import deprecated
 
 from typedal import TypeDAL
 
@@ -43,9 +44,24 @@ def is_readonly_table(db: TypeDAL, table_name: str) -> bool:
 type MaterializedModel = t.Literal["method", "organisation", "product", "supplier", "tagged", "vision"]
 
 
+@deprecated(
+    "rebuild_model() truncates the model table and can deadlock with concurrent readers; use sync_model() instead."
+)
 def rebuild_model(db: DatabaseContext, table: MaterializedModel, caching: CacheService | None = None) -> None:
     """Rebuild the materialized model table of one effective-dated table."""
     from shared_code.services.caching.writes import invalidate_cache
 
     db.executesql(f"select rebuild_{table}_model()")
+    invalidate_cache(db, table, caching=caching)
+
+
+def sync_model(db: DatabaseContext, table: MaterializedModel, caching: CacheService | None = None) -> None:
+    """Bring the model table of one effective-dated table up to date.
+
+    Only changed rows are deleted or inserted, so readers are never blocked and
+    long import transactions cannot deadlock with them on table locks.
+    """
+    from shared_code.services.caching.writes import invalidate_cache
+
+    db.executesql("select sync_effdt_model_rows(%(table)s)", placeholders={"table": table})
     invalidate_cache(db, table, caching=caching)

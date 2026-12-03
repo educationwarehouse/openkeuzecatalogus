@@ -1,9 +1,11 @@
 """Edu-V catalogue imports backed by an uploaded JSON document."""
 
+import dataclasses as dc
 import typing as t
-from dataclasses import dataclass
 
 from shared_code.data_model import AnyDict
+from shared_code.infra.database import database_context
+from shared_code.modules.auth import AuthAdapter
 from shared_code.modules.scrapers.eduv import (
     BaseEduVImporter,
     EduVFileVersion,
@@ -23,7 +25,7 @@ from shared_code.modules.scrapers.types import (
 )
 
 
-@dataclass(frozen=True)
+@dc.dataclass(frozen=True)
 class EduVFileValidationError:
     """One invalid Edu-V product row shown before a file import can continue."""
 
@@ -176,10 +178,46 @@ class EduVPayloadImporter(BaseEduVImporter):
         ]
 
 
+class EduVFileImportRequest(t.TypedDict):
+    """Queued request for importing one previewed Edu-V file in the background."""
+
+    supplier_gid: str
+    endpoint_publisher: str | None
+    payload: JsonValue
+    version: EduVFileVersion
+    filename: str
+    last_saved_by: str
+    mark_removed: bool
+    job_key: str
+
+
 class EduVFileImporter(EduVPayloadImporter):
     """Run the in-memory Edu-V flow for an uploaded document."""
 
     source = "edu-v-file-import"
+
+    @classmethod
+    def run_file(cls, request: EduVFileImportRequest) -> ImportStats:
+        """Import a queued file in its own database context, outside the web request."""
+        with database_context(cls.source) as db:
+            importer = cls.with_injected(
+                db=db,
+                auth_adapter=AuthAdapter.for_service(cls.source),
+                payload=request["payload"],
+                version=request["version"],
+                supplier_gid=request["supplier_gid"],
+                endpoint_publisher=request["endpoint_publisher"],
+            )
+
+            return importer.try_import_into_db(
+                last_saved_by=request["last_saved_by"],
+                mark_removed=request["mark_removed"],
+                supplier_gid=request["supplier_gid"],
+                endpoint_type="edu-v",
+                job_key=request["job_key"],
+                file_name=request["filename"],
+                eduv_version=request["version"],
+            )
 
 
 def default_eduv_file_version(endpoint_base_url: str | None) -> EduVFileVersion | None:
@@ -188,6 +226,7 @@ def default_eduv_file_version(endpoint_base_url: str | None) -> EduVFileVersion 
 
 
 __all__ = [
+    "EduVFileImportRequest",
     "EduVFileImporter",
     "EduVFileValidationError",
     "EduVFileVersion",

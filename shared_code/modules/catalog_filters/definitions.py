@@ -16,6 +16,8 @@ from shared_code.util.html import convert_attrs
 from .types import CatalogFilterContext, DynamicFilterMetadata, FilterOption
 
 VISIBLE_PRODUCT_COMPOSITIONS = ("single", "package")
+# Keep the legacy range identifiers so existing links and selections remain valid.
+# The unknown and lowest-price options have explicit query semantics below.
 BUDGET_BRACKETS = (
     (0.0, 0.01, "Onbekend"),
     (0.01, 10.0, "€ 0 - € 10"),
@@ -319,8 +321,9 @@ class SearchFilterDefinition(BaseCatalogFilterDefinition):
     def placeholder(self) -> str:
         """Return entity-specific placeholder text for the search input."""
         if self.context.entity_kind in {"product", "package"}:
-            return "Zoek op naam, OLID of ISBN"
-        return "Zoek op naam of OLID"
+            return "Zoek op naam of ISBN"
+        else:
+            return "Zoek op naam"
 
     def parse(self) -> str | list[str] | bool | None:
         """Parse the first non-empty search term from the request."""
@@ -522,7 +525,13 @@ class BudgetFilterDefinition(BaseCatalogFilterDefinition):
             if not math.isfinite(lower) or not math.isfinite(upper) or lower >= upper:
                 raise InvalidCatalogFilterValue(self.slug)
 
-            clause = (field >= lower) & (field < upper)
+            if lower == 0.0 and upper == 0.01:
+                clause = field == None
+            elif lower == 0.01 and upper == 10.0:
+                clause = (field >= 0.0) & (field < upper)
+            else:
+                clause = (field >= lower) & (field < upper)
+
             query = clause if query is None else query | clause
 
         if query is None:

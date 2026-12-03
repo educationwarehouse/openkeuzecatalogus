@@ -2,12 +2,14 @@
 
 import csv
 import io
+import re
 import typing as t
 import unicodedata
 import uuid
 
-from shared_code.data_model import Supplier, SupplierEd, update_effectivedated
+from shared_code.data_model import Supplier, SupplierEd, SupplierParticipation, update_effectivedated
 from shared_code.data_model.constants.catalog import PARTICIPATION_LABELS
+from shared_code.util.lists import uniq
 
 if t.TYPE_CHECKING:
     from shared_code.infra.database import DatabaseContext
@@ -19,6 +21,15 @@ HEADERS = (
     "edu_v_naam",
     "status",
 )
+OPTIONAL_HEADERS = (
+    "aanleverroute",
+    "verwacht_zichtbaar",
+    "leidende_bron",
+)
+# Edu-V cells are not consistent about spaces around the slash, e.g. `A / B` and `A/B`.
+EDU_V_NAME_SEPARATOR = re.compile(r"\s*/\s*")
+# SupplierParticipation stores these cells in varchar(255) columns.
+MAX_VALUE_LENGTH = 255
 IMPORT_STATUSES = {
     "participating": "Beschikbaar",
     "soon": "Binnenkort gedeeld",
@@ -32,10 +43,15 @@ class CatalogueImportRow(t.TypedDict):
 
     name: str
     import_name: str
+    edu_v_name: str
+    edu_v_names: list[str]
     aliases: list[str]
     suggested_gid: str
     status: str
     candidates: list[str]
+    delivery_route: str
+    expected_visibility: str
+    leading_source: str
 
 
 class CatalogueImportSelection(t.TypedDict):
@@ -46,7 +62,10 @@ class CatalogueImportSelection(t.TypedDict):
 
 
 def normalized_supplier_name(value: str) -> str:
-    """Match spelling variants without guessing at similar company names."""
+    """Match spelling variants without guessing at similar company names.
+
+    The SQL function `normalized_name_v1` applies the same normalisation in views.
+    """
     normalized = unicodedata.normalize("NFKD", value.casefold())
     return "".join(character for character in normalized if character.isalnum())
 
@@ -76,8 +95,32 @@ def read_catalogue_csv(content: bytes) -> list[CatalogueImportRow]:
         raise ValueError(message) from exc
 
 
+def split_edu_v_names(value: str) -> list[str]:
+    """Split an Edu-V cell such as `A / B` or `A/B` into its names."""
+    return uniq(name.strip() for name in EDU_V_NAME_SEPARATOR.split(value) if normalized_supplier_name(name))
+
+
+def optional_value(values_row: list[str], position: int | None) -> str:
+    """Read an optional column, which may be absent from the header or cut short in a row."""
+    if position is None or position >= len(values_row):
+        return ""
+
+    return values_row[position].strip()
+
+
+def check_value_lengths(row_number: int, values: dict[str, str]) -> None:
+    """Reject a cell that would not fit its column, before the confirmation fails on it without a row number."""
+    for header, value in values.items():
+        if len(value) > MAX_VALUE_LENGTH:
+            raise ValueError(f"Rij {row_number}: {header} mag maximaal {MAX_VALUE_LENGTH} tekens bevatten.")
+
+
 def read_inventory_rows(values: t.Iterator[list[str]]) -> list[CatalogueImportRow]:
-    """Extract the three required columns and reject duplicate supplier identities."""
+    """Extract the required and optional columns and reject duplicate supplier identities.
+
+    The Edu-V name may be empty while a supplier has not shared it yet; the official
+    name then serves as the supplier name. Otherwise the first listed Edu-V name does.
+    """
     headers = [value.strip() for value in next(values, [])]
     if any(headers.count(header) != 1 for header in HEADERS):
         raise ValueError(
@@ -85,6 +128,7 @@ def read_inventory_rows(values: t.Iterator[list[str]]) -> list[CatalogueImportRo
         )
 
     positions = [headers.index(header) for header in HEADERS]
+    optional_positions = {header: headers.index(header) if header in headers else None for header in OPTIONAL_HEADERS}
     statuses = {label.casefold(): key for key, label in IMPORT_STATUSES.items()}
     rows: list[CatalogueImportRow] = []
     seen: set[str] = set()
@@ -98,10 +142,10 @@ def read_inventory_rows(values: t.Iterator[list[str]]) -> list[CatalogueImportRo
         if len(values_row) <= max(positions):
             raise ValueError(f"Rij {row_number}: een verplichte kolom ontbreekt.")
 
-        import_name, name, source_status = (values_row[position].strip() for position in positions)
+        import_name, edu_v_name, source_status = (values_row[position].strip() for position in positions)
         key = normalized_supplier_name(import_name)
-        if not normalized_supplier_name(name) or not key or key in seen:
-            raise ValueError(f"Rij {row_number}: ontbrekende naam of dubbele officiële naam.")
+        if not key or key in seen:
+            raise ValueError(f"Rij {row_number}: ontbrekende of dubbele officiële naam.")
 
         status = statuses.get(source_status.casefold())
         if status is None:
@@ -109,15 +153,29 @@ def read_inventory_rows(values: t.Iterator[list[str]]) -> list[CatalogueImportRo
                 f"Rij {row_number}: kies Beschikbaar, Binnenkort gedeeld, In gesprek of Onbekend als status."
             )
 
+        optional_values = {
+            header: optional_value(values_row, optional_positions[header]) for header in OPTIONAL_HEADERS
+        }
+        check_value_lengths(row_number, {"officiele_naam": import_name, "edu_v_naam": edu_v_name} | optional_values)
+
+        edu_v_names = split_edu_v_names(edu_v_name)
+        name = edu_v_names[0] if edu_v_names else import_name
+        aliases = uniq((name, *edu_v_names, import_name))
+
         seen.add(key)
         rows.append(
             CatalogueImportRow(
                 name=name,
                 import_name=import_name,
-                aliases=[name],
+                edu_v_name=edu_v_name,
+                edu_v_names=edu_v_names,
+                aliases=aliases,
                 suggested_gid="",
                 status=status,
                 candidates=[],
+                delivery_route=optional_values["aanleverroute"],
+                expected_visibility=optional_values["verwacht_zichtbaar"],
+                leading_source=optional_values["leidende_bron"],
             )
         )
 
@@ -126,14 +184,45 @@ def read_inventory_rows(values: t.Iterator[list[str]]) -> list[CatalogueImportRo
     return rows
 
 
-def propose_supplier_matches(rows: list[CatalogueImportRow], suppliers: t.Iterable[Supplier]) -> None:
-    """Match the Edu-V name against normalized platform and publisher names."""
-    by_name: dict[str, set[str]] = {}
+def known_supplier_names(
+    suppliers: t.Iterable[Supplier],
+    participations: t.Iterable[SupplierParticipation],
+) -> t.Iterator[tuple[str, str]]:
+    """Yield `(gid, name)` for every name an active supplier is known by.
+
+    Archiving a supplier keeps its participation row, so names stored for a supplier that is
+    no longer active are skipped; otherwise they would be suggested as a match.
+    """
+    active_gids = set[str]()
     for supplier in suppliers:
-        gid = str(supplier.gid)
+        active_gids.add(supplier.gid)
         for name in (supplier.name, supplier.endpoint_publisher):
             if name:
-                by_name.setdefault(normalized_supplier_name(name), set()).add(gid)
+                yield supplier.gid, name
+
+    for participation in participations:
+        if participation.supplier_gid not in active_gids:
+            continue
+
+        for name in (participation.official_name, *(participation.edu_v_names or [])):
+            if name:
+                yield participation.supplier_gid, name
+
+
+def propose_supplier_matches(
+    rows: list[CatalogueImportRow],
+    suppliers: t.Iterable[Supplier],
+    participations: t.Iterable[SupplierParticipation] = (),
+) -> None:
+    """Match the Edu-V and official names against platform, publisher and previously imported names.
+
+    Matching on the official name too finds a supplier that an earlier import created
+    under its official name, before its Edu-V name was known. The names that earlier
+    imports stored still find a supplier after someone renames it in the admin.
+    """
+    by_name: dict[str, set[str]] = {}
+    for gid, name in known_supplier_names(suppliers, participations):
+        by_name.setdefault(normalized_supplier_name(name), set()).add(gid)
 
     for row in rows:
         matches = set().union(*(by_name.get(normalized_supplier_name(name), set()) for name in row["aliases"]))
@@ -178,14 +267,43 @@ def validate_import_selections(
             used_targets.add(target)
 
 
+def save_participation(
+    row: CatalogueImportRow,
+    supplier_gid: str,
+    existing: SupplierParticipation | None,
+    actor: str,
+) -> bool:
+    """Write the sheet's values for one supplier and report whether anything changed."""
+    values = {
+        "official_name": row["import_name"],
+        "edu_v_names": row["edu_v_names"],
+        "delivery_route": row["delivery_route"],
+        "expected_visibility": row["expected_visibility"],
+        "leading_source": row["leading_source"],
+    }
+
+    if existing is None:
+        SupplierParticipation.insert(supplier_gid=supplier_gid, imported_by=actor, **values)
+        return True
+    if all(existing[field] == value for field, value in values.items()):
+        return False
+
+    SupplierParticipation.where(SupplierParticipation.id == existing.id).update(imported_by=actor, **values)
+    return True
+
+
 def apply_catalogue_import(
     db: DatabaseContext,
     rows: list[CatalogueImportRow],
     selections: list[CatalogueImportSelection],
     actor: str,
 ) -> dict[str, int]:
-    """Insert effective-dated versions, preserving other supplier fields and history."""
-    suppliers = {str(supplier.gid): supplier for supplier in Supplier.collect()}
+    """Insert effective-dated versions and overwrite participation details.
+
+    Other supplier fields and supplier history are preserved.
+    """
+    suppliers = Supplier.collect().group_by_value(Supplier.gid, one_result=True)
+    participations = SupplierParticipation.collect().group_by_value(SupplierParticipation.supplier_gid, one_result=True)
     validate_import_selections(rows, selections, suppliers)
     result = {"created": 0, "updated": 0, "unchanged": 0, "skipped": 0}
 
@@ -199,22 +317,27 @@ def apply_catalogue_import(
             "catalogue_participation_status": selection["status"],
         }
         if target == "new":
-            SupplierEd.insert(name=row["name"], endpoint_type="none", last_saved_by=actor, **values)
+            created = SupplierEd.insert(name=row["name"], endpoint_type="none", last_saved_by=actor, **values)
+            save_participation(row, created.gid, None, actor)
             result["created"] += 1
         else:
             supplier = suppliers[target]
-            if all(supplier[field] == value for field, value in values.items()):
-                result["unchanged"] += 1
-                continue
+            participation_changed = save_participation(row, target, participations.get(target), actor)
+            supplier_changed = any(supplier[field] != value for field, value in values.items())
 
-            update_effectivedated(
-                db,
-                SupplierEd,
-                SupplierEd.gid == uuid.UUID(target),
-                new_values=values,
-                prio=supplier.prio,
-                last_saved_by=actor,
-            )
-            result["updated"] += 1
+            if supplier_changed:
+                update_effectivedated(
+                    db,
+                    SupplierEd,
+                    SupplierEd.gid == uuid.UUID(target),
+                    new_values=values,
+                    prio=supplier.prio,
+                    last_saved_by=actor,
+                )
+
+            if supplier_changed or participation_changed:
+                result["updated"] += 1
+            else:
+                result["unchanged"] += 1
 
     return result

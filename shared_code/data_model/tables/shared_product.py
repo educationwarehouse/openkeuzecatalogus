@@ -9,7 +9,7 @@ from typedal.fields import TextField, TypedField
 
 from shared_code.data_model.fields import UUIDReferenceField
 from shared_code.data_model.mixins.effdt.mixin import EffdtFields
-from shared_code.data_model.representers import comma_separated, dutch_bool
+from shared_code.data_model.representers import comma_separated, delivery_types, dutch_bool
 
 if t.TYPE_CHECKING:
     from shared_code.data_model import Supplier  # noqa F401; used by relationship()
@@ -19,7 +19,7 @@ def physical_digital_mix_nederlands(value: str, *_: t.Any) -> str:
     """Represent physical/digital mix values in Dutch."""
     return {
         "digital": "Digitaal",
-        "physical": "Fysiek",
+        "physical": "Folio",
         "mix": "Mix",
     }.get((value or "").lower(), "Onbekend")
 
@@ -54,14 +54,15 @@ class SharedProductField(EffdtFields):
     authors = TypedField(list[str], label="Auteurs", represent=comma_separated)
     language = TypedField(str, label="Taal")
     license_duration = TypedField(str, label="Licentieduur")
-    physical_digital_mix = TypedField(str, label="Fysiek/Digitaal Mix", represent=physical_digital_mix_nederlands)
-    digital_folio_mix = TypedField(list[str], label="Digitaal Folio Mix", represent=comma_separated)
+    physical_digital_mix = TypedField(str, label="Digitaal/Folio/Mix", represent=physical_digital_mix_nederlands)
+    # Holds the Edu-V `deliveryTypes` codes despite its historical column name.
+    digital_folio_mix = TypedField(list[str], label="Levering aan", represent=delivery_types)
     browser = TypedField(list[str], label="Browser", represent=comma_separated)
     devices = TypedField(list[str], label="Apparaten", represent=comma_separated)
     operating_systems = TypedField(list[str], label="Besturingssystemen", represent=comma_separated)
     elo_integration = TextField(label="ELO Integratie")
     more_information = TypedField(str, label="Meer Informatie")
-    priority = TypedField(int, label="Prioriteit (2: volledig, 1: aanvullend)")
+    priority = TypedField(int, default=0, label="Prioriteit (2: volledig, 1: aanvullend)")
     bouw = TypedField(list[str], label="Bouw", represent=comma_separated)
     tto = TypedField(bool, label="TTO", represent=dutch_bool)
 

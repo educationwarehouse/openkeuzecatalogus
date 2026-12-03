@@ -3,7 +3,7 @@
 import pytest
 
 from shared_code.util.env import int_from_env
-from shared_code.util.html import catalog_external_url
+from shared_code.util.urls import catalog_external_url
 
 
 @pytest.mark.parametrize(
@@ -12,7 +12,6 @@ from shared_code.util.html import catalog_external_url
         (" https://example.org/demo?q=book#preview ", "https://example.org/demo?q=book#preview"),
         ("http://example.org", "http://example.org"),
         (None, None),
-        (123, None),
         ("", None),
         ("/relative/demo", None),
         ("//example.org/demo", None),
@@ -22,7 +21,7 @@ from shared_code.util.html import catalog_external_url
         ("https://[broken", None),
     ],
 )
-def test_catalogue_external_links_require_an_absolute_http_url(value: object, expected: str | None) -> None:
+def test_catalogue_external_links_require_an_absolute_http_url(value: str | None, expected: str | None) -> None:
     """Only usable HTTP(S) links from source data become clickable catalogue links."""
     assert catalog_external_url(value) == expected
 

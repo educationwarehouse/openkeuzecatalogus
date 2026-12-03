@@ -1,11 +1,11 @@
 """Helpers for guided learning-material decision processes."""
 
-import datetime as dt
+from shared_code.util.time import display_today
 
 
 def calculate_current_schoolyear() -> int:
     """Return the start year of the academic year containing today."""
-    today = dt.date.today()
+    today = display_today()
     # split at august:
     return today.year if today.month >= 8 else today.year - 1
 

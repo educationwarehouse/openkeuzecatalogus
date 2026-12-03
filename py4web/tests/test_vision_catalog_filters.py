@@ -1,10 +1,10 @@
 """Render regressions for the private recommendation filter form."""
 
 import datetime as dt
+import typing as t
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TypedDict
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -30,7 +30,7 @@ from shared_code.modules.catalog_filters import ResolvedCatalogFilters
 from shared_code.services.caching import MemoryCacheService
 
 
-class VisionCatalogueData(TypedDict):
+class VisionCatalogueData(t.TypedDict):
     """Persisted process and catalogue data for recommendation controls."""
 
     backend: PrivateBackend
@@ -47,7 +47,8 @@ class VisionCatalogueData(TypedDict):
 def vision_catalogue_data(admin_app_request_context: None) -> Iterator[VisionCatalogueData]:
     """Use the real database, filters and recommender with transaction-local catalogue rows."""
     request.app_name = "private"
-    prefix = f"Vision-{uuid.uuid4().hex[:16]}"
+    # letters only: a digit pair like "11" in the prefix would make the numeric search term match every product
+    prefix = "Vision-" + uuid.uuid4().hex[:16].translate(str.maketrans("0123456789", "ghijklmnop"))
     backend = PrivateBackend.with_injected(
         db=db,
         auth_adapter=AuthAdapter.for_service("pytest-vision-catalogue"),

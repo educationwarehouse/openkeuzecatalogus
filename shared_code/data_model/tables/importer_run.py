@@ -1,7 +1,7 @@
 """TypeDAL table definitions for durable importer-run reporting."""
 
+import datetime as dt
 import typing as t
-from datetime import datetime
 from enum import StrEnum
 
 from pydal.validators import IS_IN_SET
@@ -42,8 +42,8 @@ class ImporterRun(TableWithGid):
     supplier_gid = OptionalUUIDField()
     supplier_name = TypedField(str, length=255)
     job_key = TypedField(str, unique=True, length=255)
-    started_at = TypedField(datetime, required=True)
-    finished_at = TypedField(datetime)
+    started_at = TypedField(dt.datetime, required=True)
+    finished_at = TypedField(dt.datetime)
     duration_ms = TypedField(int, default=0)
     success = TypedField(bool)
     phase = TypedField(

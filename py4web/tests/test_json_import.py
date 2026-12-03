@@ -1,11 +1,13 @@
 """Regression tests for effective-dated JSON grid imports."""
 
+import typing as t
 import uuid
 
 import pytest
 from common.models import db
 from common.models.grid_support.json_import import JsonImport, JsonImportConfig
 from psycopg2 import IntegrityError
+from typedal.types import Row
 
 from shared_code.data_model import Supplier, SupplierEd
 from shared_code.data_model.constants import ROLE_SUPPLIER
@@ -25,7 +27,15 @@ def _ensure_supplier_role() -> None:
     db.commit()
 
 
-def _json_import(**callbacks: object) -> JsonImport[Supplier]:
+class JsonImportCallbacks(t.TypedDict, total=False):
+    """Optional change callbacks accepted by `JsonImport`."""
+
+    after_insert: t.Iterable[t.Callable[[Row], None]]
+    after_update: t.Iterable[t.Callable[[Row], None]]
+    after_delete: t.Iterable[t.Callable[[Row], None]]
+
+
+def _json_import(**callbacks: t.Unpack[JsonImportCallbacks]) -> JsonImport[Supplier]:
     """Build a JSON importer for the supplier grid."""
     return JsonImport(
         db,

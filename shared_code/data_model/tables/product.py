@@ -8,12 +8,13 @@ from typedal import Ref, relationship
 from typedal.fields import TypedField
 from typedal.helpers import classproperty
 
-from shared_code.data_model.constants import PRODUCT_COMPOSITION_LABELS
+from shared_code.data_model.constants import PRODUCT_COMPOSITION_LABELS, ProductTieredPricing
 from shared_code.data_model.fields import OptionalUUIDField, UUIDReferenceField
 from shared_code.data_model.mixins.search import RankedSearchMixin
-from shared_code.data_model.representers import comma_separated, dutch_currency, product_composition
+from shared_code.data_model.representers import comma_separated, dutch_currency, product_composition, tiered_pricing
 from shared_code.data_model.tables.base import EffdtTable
 from shared_code.data_model.tables.shared_product import SharedProductField
+from shared_code.data_model.validators.is_tiered_pricing import IS_TIERED_PRICING
 
 if t.TYPE_CHECKING:
     from shared_code.data_model import Method, Supplier  # noqa F401; used by relationship()
@@ -35,9 +36,22 @@ class ProductEd(EffdtTable, SharedProductField):
     sample_copies_link = TypedField(str, label="Inkijkexemplaren Link")
     recommended_price = TypedField(
         float,
-        label="Adviesprijs",
+        label="Prijs incl. btw",
         requires=IS_NULL_OR(IS_FLOAT_IN_RANGE()),
         represent=dutch_currency,
+    )
+    recommended_price_excl = TypedField(
+        float,
+        label="Prijs excl. btw",
+        requires=IS_NULL_OR(IS_FLOAT_IN_RANGE()),
+        represent=dutch_currency,
+    )
+    tiered_pricing = TypedField(
+        ProductTieredPricing | None,
+        type="json",
+        label="Staffelprijzen",
+        requires=IS_TIERED_PRICING(),
+        represent=tiered_pricing,
     )
     weight = TypedField(float, label="Gewicht", requires=IS_NULL_OR(IS_FLOAT_IN_RANGE()))
     dimensions = TypedField(str, label="Afmetingen")

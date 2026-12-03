@@ -8,7 +8,7 @@ from typedal.fields import TextField, TypedField
 from typedal.helpers import classproperty
 from typedal.types import Query, Validator
 
-from shared_code.data_model.fields import UUIDReferenceField
+from shared_code.data_model.fields import UUIDReferenceField, empty_dict
 from shared_code.data_model.mixins.search import SearchMixin
 from shared_code.data_model.tables.base import EffdtTable
 from shared_code.data_model.tables.method import Method
@@ -22,7 +22,7 @@ class VisionEd(EffdtTable):
     olid = TypedField(str, label="OLID")
     onderwijskwaliteit = UUIDReferenceField(label="Onderwijskwaliteit", writable=True)
     visie = TextField(label="Visie")
-    property_bag = TypedField(object, default=lambda: {}, label="Property Bag")  # noqa: PIE807 - pydal complains if you use default=dict
+    property_bag = TypedField(object, default=empty_dict, label="Property Bag")
 
     @classmethod
     def validate_unique_olid_theme(

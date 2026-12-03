@@ -3,6 +3,7 @@
 import ast
 import importlib.util
 import sys
+import typing as t
 from pathlib import Path
 from textwrap import dedent
 
@@ -15,7 +16,17 @@ sys.modules[LINTING_TASKS_SPEC.name] = linting_tasks
 LINTING_TASKS_SPEC.loader.exec_module(linting_tasks)
 
 
-def make_module(name: str, source: str) -> object:
+class SourceModule(t.Protocol):
+    """Shape of `linting.tasks.SourceModule`, which cannot be imported by its module path."""
+
+    path: Path
+    name: str
+    tree: ast.Module
+    source: str
+    imports: dict[str, str]
+
+
+def make_module(name: str, source: str) -> SourceModule:
     """Build a source module for a lint fixture."""
     source = dedent(source).lstrip()
     path = Path(*name.split(".")).with_suffix(".py")
@@ -209,3 +220,58 @@ def test_ew005_allows_defaulted_positional_parameters_on_noqa_declarations() -> 
     )
 
     assert violations == []
+
+
+def test_ew006_reports_application_assertions_without_message() -> None:
+    """Report bare assertions in application code only."""
+    source = """
+    assert value
+    assert value, "value is set by the caller"
+    """
+    module = make_module("example.service", source)
+    test_module = make_module("example.tests.test_service", source)
+
+    violations = linting_tasks.check_assert_without_message(module.path, module.tree, "EW006", "add a message")
+    test_violations = linting_tasks.check_assert_without_message(
+        test_module.path, test_module.tree, "EW006", "add a message"
+    )
+
+    assert [(violation.line, violation.column, violation.code) for violation in violations] == [(1, 1, "EW006")]
+    assert test_violations == []
+
+
+def test_ew007_reports_dict_displays_that_only_merge_mappings() -> None:
+    """Report `{**a, **b}` merges but allow single unpacks and mixed displays."""
+    module = make_module(
+        "example.merge",
+        """
+        merged = {**first, **second}
+        copied = {**first}
+        extended = {**first, "key": value}
+        """,
+    )
+
+    violations = linting_tasks.check_dict_unpacking_merge(module.path, module.tree, "EW007", "use a | b")
+
+    assert [(violation.line, violation.column, violation.code) for violation in violations] == [(1, 10, "EW007")]
+
+
+def test_ew008_reports_bare_redirects_only() -> None:
+    """Report bare redirect statements while allowing returned and raised redirects."""
+    module = make_module(
+        "example.controller",
+        """
+        def controller() -> None:
+            redirect(URL("index"))
+            py4web.redirect(URL("index"))
+            raise redirect(URL("index"))
+            return redirect(URL("index"))
+        """,
+    )
+
+    violations = linting_tasks.check_redirect_without_return(module.path, module.tree, "EW008", "return redirect")
+
+    assert sorted((violation.line, violation.column, violation.code) for violation in violations) == [
+        (2, 5, "EW008"),
+        (3, 5, "EW008"),
+    ]

@@ -14,6 +14,8 @@ from shared_code.util.strings import pluralize
 from .csrf import same_origin
 from .error_ticket_helper import error_ticket_helper
 from .route_stats import TimedTemplate, controller_timer, route_stats
+from .site_access import site_access_fixtures
+from .site_links import site_link_fixtures
 from .static_hash import static_hash
 
 
@@ -92,7 +94,12 @@ def common(
     if (tracked := _tracked(template)) is not None:
         fixtures.append(tracked)
     fixtures.append(same_origin)
-    fixtures.extend((session, grid_action_signer, auth.flash, auth, db, CommonHelpers, static_hash))
+    fixtures.extend((session, grid_action_signer, auth.flash, auth, db))
+    # after auth and db: the gate reads the actor's memberships before the controller runs
+    fixtures.extend(site_access_fixtures())
+    # after db: it resolves link gids while the request still holds a connection
+    fixtures.extend(site_link_fixtures(template))
+    fixtures.extend((CommonHelpers, static_hash))
     fixtures.extend(optional)
     fixtures.append(error_ticket_helper)
     return action.uses(*_timers(fixtures))
@@ -119,6 +126,7 @@ def admin(
             auth.user,
             auth.requires_membership(ROLE_ADMIN),
             db,
+            *site_link_fixtures(template),  # after db, see common()
             CommonHelpers,
             static_hash,
         )

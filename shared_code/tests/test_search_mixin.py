@@ -1,11 +1,23 @@
-"""Integration tests for SearchMixin on Product and Method."""
+"""Integration tests for SearchMixin on Product, Method, Supplier and Organisation."""
 
 import typing as t
+import uuid
 
 import pytest
 from typedal import TypeDAL
 
-from shared_code.data_model import Method, MethodEd, Product, ProductEd, SearchRankWeight, Supplier, SupplierEd
+from shared_code.data_model import (
+    Method,
+    MethodEd,
+    Organisation,
+    OrganisationEd,
+    Product,
+    ProductEd,
+    SearchRankWeight,
+    Supplier,
+    SupplierEd,
+)
+from shared_code.data_model.constants import OrganisationType
 from shared_code.data_model.mixins.search import basic_search_query
 from shared_code.infra.database.tables import is_readonly_table
 
@@ -293,6 +305,57 @@ def test_method_search_matches_supplier_names_but_prefers_method_name(
         "Zeta Target Method",
         "Alpha Method",
     ]
+
+
+def _insert_suppliers(db: TypeDAL, names: list[str]) -> None:
+    """Insert and commit suppliers with the given names."""
+    for name in names:
+        SupplierEd.insert(name=name, olid=f"rank-{uuid.uuid4().hex}")
+    db.commit()
+
+
+def test_search_ranks_exact_then_prefix_then_word_prefix_then_contains(db_per_file: TypeDAL) -> None:
+    """A name equal to the term beats one starting with it, a later word starting with it, and a partial match."""
+    token = f"zq{uuid.uuid4().hex[:8]}"
+    _insert_suppliers(
+        db_per_file,
+        [f"K{token}", f"Wings {token}mond", f"{token} College", token],
+    )
+
+    rows = Supplier.search(token, select=[Supplier.gid, Supplier.name]).collect()
+
+    assert [row.name for row in rows] == [token, f"{token} College", f"Wings {token}mond", f"K{token}"]
+
+
+def test_search_ranks_multiple_terms_by_weakest_term_then_total(db_per_file: TypeDAL) -> None:
+    """Every term must match well; equally weak rows are ordered by how well all terms match."""
+    token = f"zq{uuid.uuid4().hex[:8]}"
+    _insert_suppliers(
+        db_per_file,
+        [f"{token} Superatlas", f"Wings {token}mond Atlas", f"{token} Atlas"],
+    )
+
+    rows = Supplier.search(f"{token} atlas", select=[Supplier.gid, Supplier.name]).collect()
+
+    # weakest terms: word prefix, word prefix (with a weaker total), and contains
+    assert [row.name for row in rows] == [f"{token} Atlas", f"Wings {token}mond Atlas", f"{token} Superatlas"]
+
+
+def test_exclude_term_keeps_rows_with_empty_search_fields(db_per_file: TypeDAL) -> None:
+    """An empty searched field means "does not contain the excluded term", not "unknown"."""
+    token = f"zq{uuid.uuid4().hex[:8]}"
+    for name in (f"{token} Roer College", f"{token} Insula College"):
+        OrganisationEd.insert(
+            name=name,
+            short_name=None,
+            organisation_type=OrganisationType.SCHOOL.value,
+            email_domains=[],
+        )
+    db_per_file.commit()
+
+    rows = Organisation.search(f"{token} -roer", select=[Organisation.gid, Organisation.name]).collect()
+
+    assert [row.name for row in rows] == [f"{token} Insula College"]
 
 
 def _random_sorted_page(supplier_gid: str, page: int) -> list[str]:

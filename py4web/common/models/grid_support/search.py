@@ -36,6 +36,21 @@ class LimitConfig(t.TypedDict):
 type T_Limit = dict[int, str] | t.Iterable[int] | LimitConfig | t.Literal[False] | None
 
 
+def search_request_data() -> AnyDict:
+    """Return the request values that describe the grid search, without posted record forms.
+
+    Grid searches post their filters together with `_grid_id`. Any other POST, such as
+    saving an edit form, uses the query string only: otherwise a form field that shares
+    a filter's name (like a supplier's `endpoint_type`) would filter the record out of
+    the grid's scope and the save would be refused.
+    """
+    data = get_request_data()
+    if "_grid_id" in data:
+        return data
+
+    return dict(request.query or {})
+
+
 class SearchField(Field):
     """Extended Field that allows custom query building logic for EddieSearch.
 
@@ -127,7 +142,7 @@ class SearchField(Field):
         default = kwargs.get("default")
 
         def request_default() -> t.Any:
-            data = get_request_data()
+            data = search_request_data()
             if (value := data.get(fieldname)) is not None:
                 return value
             elif callable(default):
@@ -207,6 +222,7 @@ class EddieSearch:
         formstyle: FormStyle = FormStyleBootstrap4,
         search_filters: t.Iterable[Field | SearchField] = (),
         limit: T_Limit = None,
+        text_search: t.Callable[[str], Query] | None = None,
         **kw: t.Any,
     ) -> None:
         """Initialize the search state, filters, and form wiring from a request."""
@@ -215,7 +231,7 @@ class EddieSearch:
         kw["formstyle"] = formstyle = deepcopy(formstyle)
         formstyle.classes["input[type=submit]"] = "d-none"
 
-        self.data = get_request_data()
+        self.data = search_request_data()
 
         self.form_settings = kw
         self.table = table
@@ -252,11 +268,12 @@ class EddieSearch:
 
             # process request:
             if search_query := self.data.get("q", "").strip():
-                builder = (
-                    table.search(search_query, builder=builder)
-                    if issubclass(table, SearchMixin)
-                    else apply_basic_search(search_query, table, builder)
-                )
+                if text_search:
+                    builder = builder.where(text_search(search_query))
+                elif issubclass(table, SearchMixin):
+                    builder = table.search(search_query, builder=builder)
+                else:
+                    builder = apply_basic_search(search_query, table, builder)
 
             builder = self._apply_extra_filters(table, builder, search_filters)
 
@@ -266,7 +283,7 @@ class EddieSearch:
 
             self.builder = builder
         elif search_query := self.data.get("q", "").strip():
-            self.query &= basic_search_query(search_query, table)
+            self.query &= text_search(search_query) if text_search else basic_search_query(search_query, table)
 
     @staticmethod
     def limit_config(limit: T_Limit) -> LimitConfig | None:

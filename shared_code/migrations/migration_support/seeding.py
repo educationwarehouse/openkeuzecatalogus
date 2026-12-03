@@ -1,6 +1,5 @@
 """Helpers to import seed data from remote or file-based JSON endpoints."""
 
-import datetime as dt
 import json
 import os
 import typing as t
@@ -13,6 +12,7 @@ from yayarl import URL
 
 from shared_code.data_model import AnyDict
 from shared_code.migrations.migration_support import simple_progress
+from shared_code.util.time import utcnow
 
 
 def insert_relationship_v1(
@@ -84,7 +84,7 @@ def insert_relationship_v1(
             "last_saved_by": last_saved_by,
             "comment": comment or f"insert_relationship_v1.{predicate}",
             "effstatus": True,
-            "effdt": dt.datetime.now(),
+            "effdt": utcnow(),
         },
     )
     return True

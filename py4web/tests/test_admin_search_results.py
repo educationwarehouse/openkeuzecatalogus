@@ -1,12 +1,17 @@
-"""Regression coverage for search results whose navigation parent is missing."""
+"""Regression coverage for admin search results and the search preview."""
 
+import uuid
+from collections.abc import Iterator
 from pathlib import Path
 
 import bs4
 import pytest
-from apps.admin.models.search_orgs import SearchTableConfig, global_search_configs
+from apps.admin.models.search_orgs import PREVIEW_RESULTS_PER_TYPE, SearchTableConfig, global_search_configs
+from common.models import db
 from common.models.rendering import render_template
 from pydal.objects import Row
+
+from shared_code.data_model import SupplierEd
 
 TEMPLATES_PATH = Path(__file__).resolve().parents[1] / "apps" / "admin" / "templates"
 
@@ -79,3 +84,41 @@ def test_search_templates_preserve_results_with_missing_parents(
         assert not preview_item.has_attr("href")
 
     assert preview.select_one(".admin-search-preview-more a[href]") is not None
+
+
+@pytest.fixture()
+def supplier_search_config(admin_app_request_context: None) -> Iterator[SearchTableConfig]:
+    """Use the real supplier search configuration and roll back suppliers created by the test."""
+    try:
+        yield next(config for config in global_search_configs() if config.label == "Leverancier")
+    finally:
+        db.rollback()
+
+
+def _insert_suppliers(names: list[str]) -> None:
+    """Insert transaction-local suppliers with the given names."""
+    for name in names:
+        SupplierEd.insert(name=name, olid=f"preview-{uuid.uuid4().hex}")
+
+
+def test_search_preview_leaves_out_weaker_matches(supplier_search_config: SearchTableConfig) -> None:
+    """The preview shows only the best match when the other matches are less relevant."""
+    token = f"zq{uuid.uuid4().hex[:8]}"
+    _insert_suppliers([f"Wings {token}mond", f"{token} College", f"K{token}"])
+
+    rows = supplier_search_config.preview_rows(token)
+
+    assert [row.name for row in rows] == [f"{token} College"]
+
+
+def test_search_preview_shows_equally_relevant_matches_up_to_the_limit(
+    supplier_search_config: SearchTableConfig,
+) -> None:
+    """Equally relevant matches share the preview, capped at the per-type limit."""
+    token = f"zq{uuid.uuid4().hex[:8]}"
+    _insert_suppliers([f"{token} Alpha", f"{token} Beta", f"{token} Gamma", f"{token} Delta", f"K{token}"])
+
+    rows = supplier_search_config.preview_rows(token)
+
+    assert len(rows) == PREVIEW_RESULTS_PER_TYPE
+    assert {row.name for row in rows} <= {f"{token} Alpha", f"{token} Beta", f"{token} Gamma", f"{token} Delta"}

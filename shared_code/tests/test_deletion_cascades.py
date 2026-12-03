@@ -93,6 +93,27 @@ def test_deleting_supplier_removes_its_methods_and_products_from_active_catalogu
     assert not Product.where(gid=product.gid).exists()
 
 
+def test_archived_supplier_versions_remain_listed_for_the_archive_view(
+    migrated_db_per_file: None, db_per_file: TypeDAL
+) -> None:
+    """The admin archive must still find a supplier after it has been archived."""
+    assert migrated_db_per_file is None
+
+    supplier = SupplierEd.insert(name="Archived for history", olid="archived-for-history")
+    assert supplier is not None
+
+    backend = SupplierBackend.with_injected(
+        db=db_per_file, auth_adapter=AuthAdapter.for_service("pytest.supplier-archive-history")
+    )
+    backend.archive_supplier(supplier.gid)
+
+    versions = backend.list_my_supplier_versions().where(gid=supplier.gid).collect()
+
+    assert not Supplier.where(gid=supplier.gid).exists()
+    assert len(versions) == 2
+    assert {version.effstatus for version in versions} == {True, False}
+
+
 def test_archiving_board_cascades_through_its_school_hierarchy(
     migrated_db_per_file: None, db_per_file: TypeDAL
 ) -> None:

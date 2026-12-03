@@ -29,6 +29,8 @@ services:
     <<: [*security-hardening, *memory-limit]
     environment: &shared_environment
       PROJECT: ${PROJECT}
+      # store and compute in UTC; only the frontend converts to Europe/Amsterdam
+      TZ: UTC
       PYTHONIOENCODING: "UTF-8"
       HOSTINGDOMAIN: ${HOSTINGDOMAIN}
       PY4WEB_SUBDOMAIN: ${PY4WEB_SUBDOMAIN}
@@ -79,10 +81,18 @@ services:
       SERVICE_NAME: migrate
       EDDIE_EMAIL: ${EDDIE_EMAIL}
       AUTO_APPROVE_AND_LOGIN_AFTER_REGISTRATION: ${AUTO_APPROVE_AND_LOGIN_AFTER_REGISTRATION:-0}
+      ENTREE_ENABLED: ${ENTREE_ENABLED:-}
       ENTREE_FAKE: ${ENTREE_FAKE:-0}
       ENTREE_CLIENT_ENDPOINT: ${ENTREE_CLIENT_ENDPOINT}
       ENTREE_CLIENT_ID: ${ENTREE_CLIENT_ID}
       ENTREE_CLIENT_SECRET: ${ENTREE_CLIENT_SECRET}
+      # install profile (see `edwh setup`); empty values fall back on the state of development:
+      SITE_ACCESS: ${SITE_ACCESS:-}
+      PRIVATE_APP_ENABLED: ${PRIVATE_APP_ENABLED:-1}
+      KENNISNET_CATALOGUE_BASE_URL: ${KENNISNET_CATALOGUE_BASE_URL:-}
+      # Edu-V M2M: which <name>.key/.crt pair in /shared_keys/eduv signs token requests
+      # (the client id is configured per supplier)
+      EDUV_SIGNING_KEY_NAME: ${EDUV_SIGNING_KEY_NAME:-placeholder}
       MIGRATIONS_FILE: /pythonpath/shared_code/migrations/migrations.py
       MIGRATE_SEED_BASE_URL: ${MIGRATE_SEED_BASE_URL}
       MIGRATE_SEED_BEARER_TOKEN: ${MIGRATE_SEED_BEARER_TOKEN}
@@ -289,26 +299,38 @@ services:
       timeout: 5s
       retries: 3
       start_period: 60s
+    # the other pgq services reuse the anchored mounts below through `*pgq-common-volumes`
     volumes:
-      - type: bind
+      - &pgq-code-volume
+        type: bind
         source: ./pgq
         target: /pythonpath/pgq
         read_only: true
-      - type: bind
+      - &pgq-shared-code-volume
+        type: bind
         source: ./shared_code
         target: /pythonpath/shared_code
         read_only: true
-      - type: bind
+      - &pgq-shared-cache-volume
+        type: bind
         source: ./shared_cache
         target: /shared_cache
-      - type: bind
+      - &pgq-shared-applog-volume
+        type: bind
         source: ./shared_applog
         target: /shared_applog
       # py4web stages keuzecanvas HTML here and streams the rendered PDF back out of it
       # (same mount as the py4web service), so pgq-pdf needs it read-write
-      - type: bind
+      - &pgq-shared-user-storage-volume
+        type: bind
         source: ./shared_user_storage
         target: /shared_user_storage
+      # only the scraper worker signs Edu-V token requests, so only it gets the Edu-V keys
+      # (and not the rest of /shared_keys)
+      - type: bind
+        source: ./shared_keys/eduv
+        target: /shared_keys/eduv
+        read_only: true
 
   pgq-scheduler:
     # this is the one that has `pgq.schedule`, the others just contain endpoints (except health-check).
@@ -319,6 +341,13 @@ services:
       SERVICE_NAME: pgq-scheduler
     deploy:
       replicas: 1 # prevent double scheduling
+    # everything from pgq-scrapers except the Edu-V keys
+    volumes: &pgq-common-volumes
+      - *pgq-code-volume
+      - *pgq-shared-code-volume
+      - *pgq-shared-cache-volume
+      - *pgq-shared-applog-volume
+      - *pgq-shared-user-storage-volume
 
   pgq-applog:
     <<: *pgq
@@ -326,6 +355,7 @@ services:
       <<: *shared_environment
       SERVICE_NAME: pgq-applog
     command: pgq run pgq.consumers.applog:main --batch-size 5
+    volumes: *pgq-common-volumes
     deploy:
       replicas: ${PGQ_WORKERS:-3} # workers
 
@@ -335,6 +365,7 @@ services:
       <<: *shared_environment
       SERVICE_NAME: pgq-maintenance
     command: pgq run pgq.consumers.maintenance:main --batch-size 1
+    volumes: *pgq-common-volumes
     deploy:
       replicas: ${PGQ_WORKERS:-3} # workers
 
@@ -349,6 +380,7 @@ services:
       <<: *shared_environment
       SERVICE_NAME: pgq-pdf
     command: pgq run pgq.consumers.pdf:main --batch-size 1
+    volumes: *pgq-common-volumes
     deploy:
       # note: different variable:
       replicas: ${PDF_WORKERS:-2} # workers
@@ -472,6 +504,7 @@ services:
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
       - POSTGRES_DB=${POSTGRES_DATABASE}
       - POSTGRES_MAX_CONNECTIONS=200
+      - TZ=UTC
     networks:
       backend:
         aliases:

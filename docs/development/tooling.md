@@ -61,7 +61,7 @@ monitor replica memory too. Recreate the Redis containers to apply these options
 
 `edwh lint` extends the default lint workflow with project-specific checks:
 
-- Ruff import and formatting checks
+- formatting checks: Ruff (imports and formatting) and Prettier, reported as one result
 - `ty` type checks
 - `tsc` type checks for TypeScript files
 - FIXME marker detection in source comments
@@ -77,6 +77,11 @@ Current custom EW rules:
 - `EW001`: avoid `monkeypatch.setattr(...)`; prefer a focused fixture or an explicit test seam instead
 - `EW002`: call `.with_injected(...)` rather than `.from_env(...)` directly on an Endow injectable, except inside its own `from_env` factory
 - `EW003`: provide every runtime input required by an Endow injectable when calling `.with_injected(...)`
+- `EW004`: do not use a bare `*` directly before a defaulted parameter
+- `EW005`: pass defaulted parameters of project callables by keyword instead of positionally
+- `EW006`: give application-code assertions a message explaining why the condition should hold (tests are exempt)
+- `EW007`: merge dicts with `a | b` instead of `{**a, **b}`; when an operand is a mapping that does not support `|`, keep the unpacking and suppress with `# noqa: EW007`
+- `EW008`: use `return redirect(...)` (or `raise redirect(...)`) instead of a bare `redirect(...)` statement
 
 Suppress a specific custom lint violation with a same-line `# noqa: EW001` (or the relevant EW code) only when there is a justified exception.
 

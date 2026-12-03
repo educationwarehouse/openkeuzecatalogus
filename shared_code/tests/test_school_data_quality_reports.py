@@ -57,3 +57,26 @@ def test_mapping_report_includes_location_when_board_organisation_is_removed(db_
     db_per_file.commit()
 
     assert location.gid in _reported_location_gids(db_per_file)
+
+
+def test_email_domain_report_lists_only_schools_without_domains(db_per_file: TypeDAL) -> None:
+    """A school with an empty domain array is reported; one with a domain is not."""
+    without_domains = OrganisationEd.insert(
+        name="Report School Without Domains",
+        organisation_type=OrganisationType.SCHOOL.value,
+        email_domains=[],
+    )
+    with_domain = OrganisationEd.insert(
+        name="Report School With Domain",
+        organisation_type=OrganisationType.SCHOOL.value,
+        email_domains=["report-school.example.test"],
+    )
+    assert without_domains is not None
+    assert with_domain is not None
+    db_per_file.commit()
+
+    rows = db_per_file.executesql("SELECT school_gid FROM schools_without_email_domain_report_v1")
+    reported = {str(row[0]) for row in rows}
+
+    assert str(without_domains.gid) in reported
+    assert str(with_domain.gid) not in reported

@@ -15,6 +15,7 @@ from shared_code.modules.comparison.types import (
     ComparisonField,
     ComparisonPage,
     ComparisonRecord,
+    ComparisonValueLinks,
     ComparisonVision,
     ComparisonVisionValue,
     VisionIds,
@@ -23,7 +24,9 @@ from shared_code.modules.methods import MethodBackend
 from shared_code.modules.products import ProductBackend
 from shared_code.modules.visions import VisionBackend
 from shared_code.services import Applogger
+from shared_code.util.lists import uniq
 from shared_code.util.types import Ordered
+from shared_code.util.urls import catalog_external_url, catalog_external_urls
 
 
 class ComparisonBackend(Domain):
@@ -46,7 +49,8 @@ class ComparisonBackend(Domain):
         ordered_rows = [rows_by_gid[gid] for gid in gids if gid in rows_by_gid]
         visions_by_gid, vision_ids = self._comparison_visions(ordered_rows, model_kind)
         fields_by_gid = {row.gid: self._comparison_field_values(row, model_kind) for row in ordered_rows}
-        fields = self._comparison_fields(ordered_rows, model_kind, fields_by_gid)
+        links_by_gid = {row.gid: self._comparison_field_links(row, model_kind) for row in ordered_rows}
+        fields = self._comparison_fields(ordered_rows, model_kind, fields_by_gid, links_by_gid)
         visions = self._comparison_vision_rows(ordered_rows, visions_by_gid)
 
         self.applog.log_catalog_compare(
@@ -60,50 +64,93 @@ class ComparisonBackend(Domain):
             "fields": fields,
             "visions": visions,
             "missing_count": len(gids) - len(ordered_rows),
+            "catalog_entity_kind": model_kind,
         }
 
+    @staticmethod
+    def _table(entity_kind: CatalogEntityKind) -> type[Method] | type[Product]:
+        """Return the model table compared for an entity kind."""
+        if entity_kind == "method":
+            return Method
+        return Product
+
     @classmethod
-    def _comparison_field_values(cls, row: TypedRow, entity_kind: CatalogEntityKind) -> dict[str, str]:
-        table = Method if entity_kind == "method" else Product
+    def _comparison_field_values(cls, row: TypedRow, entity_kind: CatalogEntityKind) -> dict[str, t.Any]:
+        """Return the raw public field values; the template represents each value exactly once."""
+        table = cls._table(entity_kind)
 
         record = {name: row[name] for name in table.fields if is_public_readable_field(table, name)}
-        record["supplier"] = row.supplier.name or "—"
+        record["supplier"] = row.supplier.name
         record.pop("supplier_gid", None)
         if entity_kind == "product":
-            record["method"] = row.method.name or "—"
+            record["method"] = row.method.name
             record.pop("method_gid", None)
 
-        def default_represent(value: t.Any, _: TypedRow) -> str:
-            return (
-                "—"
-                if value is None
-                else json.dumps(value, ensure_ascii=False, indent=2, default=str)
-                if isinstance(value, (dict, list))
-                else str(value)
-            )
+        return record
 
-        def comparison_field(name: str, value: t.Any) -> str:
-            fld = getattr(table, name, None)
-            represent = getattr(fld, "represent", None) or default_represent
+    @classmethod
+    def _comparison_text(cls, entity_kind: CatalogEntityKind, name: str, value: t.Any) -> str:
+        """Represent a value as text, only to decide whether the selected records differ."""
+        # The template shows every empty value as "Niet opgegeven", so empty values never differ from each other.
+        if value is None or value == "" or value == [] or value == {}:
+            return ""
 
-            return represent(value, row)
+        table = cls._table(entity_kind)
+        represent = getattr(getattr(table, name, None), "represent", None)
+        if callable(represent):
+            return str(represent(value, None))
+        elif isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
-        return {name: comparison_field(name, value) for name, value in record.items()}
+        return str(value)
+
+    @classmethod
+    def _comparison_field_links(cls, row: TypedRow, entity_kind: CatalogEntityKind) -> dict[str, ComparisonValueLinks]:
+        """Collect the URLs of each public field from its raw value, with the text items next to them.
+
+        Represented values join list items into one string, so a field with several URLs
+        could otherwise only be shown as one broken link. List items that are not URLs are
+        shown under the links.
+        """
+        table = cls._table(entity_kind)
+
+        links: dict[str, ComparisonValueLinks] = {}
+        for name in table.fields:
+            if not is_public_readable_field(table, name):
+                continue
+
+            value = row[name]
+            if not isinstance(value, (str, list)):
+                continue
+
+            if not (urls := catalog_external_urls(value)):
+                continue
+
+            items = value if isinstance(value, list) else []
+            texts = [text for item in items if not catalog_external_url(item) and (text := item.strip())]
+            links[name] = {"links": urls, "texts": texts}
+
+        return links
 
     @classmethod
     def _comparison_fields(
         cls,
         rows: list[Method | Product],
         entity_kind: CatalogEntityKind,
-        fields_by_gid: dict[str, dict[str, str]],
+        fields_by_gid: dict[str, dict[str, t.Any]],
+        links_by_gid: dict[str, dict[str, ComparisonValueLinks]],
     ) -> list[ComparisonField]:
         """Transpose record fields into display rows and mark changed values."""
-        field_names = dict.fromkeys(name for row in rows for name in fields_by_gid[row.gid])
+        field_names = uniq(name for row in rows for name in fields_by_gid[row.gid])
+        no_links: ComparisonValueLinks = {"links": [], "texts": []}
+
         result: list[ComparisonField] = []
         for name in field_names:
             label = cls._field_label(entity_kind, name)
-            values = [fields_by_gid[row.gid].get(name, "—") for row in rows]
-            result.append({"name": name, "label": label, "values": values, "different": len(set(values)) > 1})
+            values = [fields_by_gid[row.gid].get(name) for row in rows]
+            links = [links_by_gid[row.gid].get(name, no_links) for row in rows]
+            texts = {cls._comparison_text(entity_kind, name, value) for value in values}
+            result.append({"name": name, "label": label, "values": values, "links": links, "different": len(texts) > 1})
 
         return result
 
@@ -123,7 +170,7 @@ class ComparisonBackend(Domain):
         if label := relationship_labels.get(name):
             return label
 
-        table = Method if entity_kind == "method" else Product
+        table = cls._table(entity_kind)
         return str(getattr(getattr(table, name, None), "label", None) or name.replace("_", " ").capitalize())
 
     def _comparison_visions(

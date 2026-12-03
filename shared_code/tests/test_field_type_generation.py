@@ -75,6 +75,9 @@ def test_payload_type_renderers_include_import_fields_and_exclude_private_public
 
     assert "class PublicProduct(t.TypedDict, total=False):" in public_payloads
     assert "    recommended_price: float" in public_payloads
+    assert "from shared_code.data_model.constants import ProductTieredPricing" in public_payloads
+    assert "    tiered_pricing: ProductTieredPricing | None" in public_payloads
+    assert "    tiered_pricing: ProductTieredPricing | None" in import_payloads
     assert "    gid: str" in public_payloads
     assert "    method_gid: str" in public_payloads
     assert "    product_family_name: str | None" in public_payloads

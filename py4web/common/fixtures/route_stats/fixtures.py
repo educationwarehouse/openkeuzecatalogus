@@ -1,6 +1,5 @@
 """The py4web fixtures that do the measuring, and hand the result to every sink."""
 
-import datetime as dt
 import logging
 import time
 import typing as t
@@ -9,6 +8,7 @@ from py4web.core import Fixture, Template
 
 from py4web import request
 from shared_code.data_model import AnyDict
+from shared_code.util.time import display_today
 from shared_code.util.types import MultiValue
 
 from .contracts import RouteStatsSink, backend_names, request_signature
@@ -172,7 +172,8 @@ class RouteStatsFixture(Fixture):
         params: dict[str, t.Any] = dict(request.query or {})
 
         anonymous, actor_id = self._actor_identity()
-        day = dt.date.today().isoformat()
+        # bucket by the Dutch day the admin page shows, not the UTC day
+        day = display_today().isoformat()
         signature = request_signature(route, params, anonymous=anonymous, actor_id=actor_id)
         controller_seconds = float(context.get(CONTROLLER_SECONDS) or 0.0)
         template_seconds = float(context.get(TEMPLATE_SECONDS) or 0.0)

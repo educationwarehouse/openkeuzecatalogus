@@ -8,12 +8,14 @@ from pydal.validators import IS_EMAIL
 from typedal.fields import Field, TypedField
 from typedal.types import Query
 
+from shared_code.data_model.constants import ROLE_ACCEPTANCE
 from shared_code.data_model.tables import AuthUser, DecisionTeam, Identity, Organisation, Supplier
 from shared_code.data_model.validators.is_existing_sso_account import build_normalized_email_match_query
 from shared_code.services.mail.contracts import Mailer
 from shared_code.util.email import (
     canonicalize_email_for_similarity,
     email_domain_sql_v1,
+    extract_email_domain,
     normalize_email_for_lookup,
 )
 
@@ -22,6 +24,8 @@ from .contract import AuthContext
 
 if t.TYPE_CHECKING:
     from shared_code.infra.database import DatabaseContext
+
+ACCEPTANCE_GROUP_LABEL = "Acceptatietesters"
 
 
 class InviteMembershipTarget(t.TypedDict):
@@ -64,16 +68,54 @@ class InviteLookupResult(t.TypedDict):
 
 
 class AuthSupportBackend(Domain):
-    """Shared auth-side orchestration for invites and membership support."""
+    """Shared logic for invitations and memberships."""
 
     db: DatabaseContext
     auth: AuthContext
     mailer: Mailer
 
+    @staticmethod
+    def acceptance_group_gid() -> str | None:
+        """Return the gid of the group that grants access to a members-only site."""
+        group = Identity.where(Identity.email == ROLE_ACCEPTANCE).select(Identity.object_id).first()
+        return group.object_id if group else None
+
+    @staticmethod
+    def may_join_members_site(email: str) -> bool:
+        """Return whether this email may register on a `SITE_ACCESS=members` install.
+
+        Allowed if the address has a user identity or its domain belongs to an organisation or
+        supplier in this install.
+
+        Retracting an invitation removes the membership but keeps the identity, so that address can
+        still register and then sees the no-access page. This is intended because registering grants
+        no access and site access is checked separately on every request. Do not add a
+        qualifying-membership filter here.
+        """
+        normalized_email = normalize_email_for_lookup(email)
+        if not normalized_email:
+            return False
+
+        identity_query = build_normalized_email_match_query(Identity.email, normalized_email)
+        if Identity.where(identity_query).where(Identity.object_type == "user").count():
+            return True
+
+        domain = extract_email_domain(normalized_email)
+        if not domain:
+            return False
+
+        return bool(
+            Organisation.where(Organisation.email_domains.contains(domain)).count()
+            or Supplier.where(Supplier.email_domains.contains(domain)).count()
+        )
+
     def resolve_membership_target(self, membership_gid: str | None) -> InviteMembershipTarget | None:
-        """Resolve an inviteable supplier, organisation, or teaching-team target."""
+        """Resolve an inviteable supplier, organisation, teaching-team or acceptance target."""
         if not membership_gid:
             return None
+
+        if membership_gid == self.acceptance_group_gid():
+            return InviteMembershipTarget(gid=membership_gid, label=ACCEPTANCE_GROUP_LABEL)
 
         if organisation := Organisation.where(gid=membership_gid).select(Organisation.name).first():
             return InviteMembershipTarget(
@@ -323,6 +365,7 @@ class AuthSupportBackend(Domain):
 
 
 __all__ = [
+    "ACCEPTANCE_GROUP_LABEL",
     "AuthSupportBackend",
     "InviteCandidate",
     "InviteLookupResult",

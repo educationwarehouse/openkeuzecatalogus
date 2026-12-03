@@ -7,6 +7,7 @@ from pgq.backend import pgq_backend
 from pgq.queue import WorkerQueuer
 from shared_code.modules.scrapers.abs import ImportRunExtras
 from shared_code.modules.scrapers.eduv import EduVImporter
+from shared_code.modules.scrapers.eduv.json_import import EduVFileImporter, EduVFileImportRequest
 from shared_code.modules.scrapers.kennisnet_catalogue import (
     KennisnetCatalogueRefreshRequest,
     refresh_kennisnet_catalogue_if_stale,
@@ -66,6 +67,15 @@ async def main() -> WorkerQueuer:
         print(f"[importer] {data}")
 
         result = await unblock(lambda: EduVImporter.run(**data))
+
+        return str(result)
+
+    @pgq.entrypoint("start_importer_edu-v-file")
+    async def importer_eduv_file(job: Job) -> str:
+        data = parse_payload(job.payload, strict=True, as_type=EduVFileImportRequest)
+        print(f"[importer] start 'edu-v-file' {data['filename']} for {data['supplier_gid']}")
+
+        result = await unblock(lambda: EduVFileImporter.run_file(data))
 
         return str(result)
 

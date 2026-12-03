@@ -1,5 +1,6 @@
 """Importer tests executed in the PGQ suite."""
 
+import datetime as dt
 import json
 import typing as t
 import uuid
@@ -16,7 +17,7 @@ from typedal import TypeDAL
 from yayarl import URL
 
 from shared_code.data_model import ImporterRun, ImporterRunEvent, Method, MethodEd, Product, ProductEd, SupplierEd
-from shared_code.infra.database import database_context, rebuild_model
+from shared_code.infra.database import database_context, sync_model
 from shared_code.modules.auth import AuthAdapter
 from shared_code.modules.scrapers.eduv import (
     EduVFileVersion,
@@ -24,6 +25,7 @@ from shared_code.modules.scrapers.eduv import (
     EduVImporterV2,
     fetch_eduv_product_page,
     fetch_eduv_products,
+    normalize_publisher_name,
 )
 from shared_code.modules.scrapers.eduv.generated import catalogue_v1_1_0, catalogue_v2_0_0
 from shared_code.modules.scrapers.eduv.json_import import EduVFileImporter, default_eduv_file_version
@@ -37,6 +39,8 @@ from shared_code.modules.scrapers.kennisnet_catalogue import (
     refresh_kennisnet_catalogue_if_stale,
 )
 from shared_code.modules.scrapers.kennisnet_import import KennisnetCatalogueImporter
+from shared_code.services.eduv import EduVTokenError, StaticEduVTokenProvider
+from shared_code.services.eduv.fake import FAKE_BEARER
 from shared_code.util import olid
 
 FIXTURE_DIR = Path(__file__).parent / "data" / "eduv"
@@ -44,6 +48,8 @@ BASE_URL_V1 = (FIXTURE_DIR / "v1.1.0").resolve().as_uri()
 BASE_URL_V2 = (FIXTURE_DIR / "v2.0.0").resolve().as_uri()
 
 EDUV_PGQ_SUPPLIER_GID = "e6bbca64-cf76-46d6-a1a4-3a1d61010c66"  # fixed test gid
+SUPPLIER_AUTHORIZATION_SERVER = "https://supplier.test/oauth2/token"
+SUPPLIER_CLIENT_ID = "eduv-openkeuzecatalogus"
 
 ERROR_UNUSED_FIELDS = "unused top-level fields"
 STRICT_UNUSED = True
@@ -56,6 +62,7 @@ class FixtureFileHandler(BaseHTTPRequestHandler):
         """Serve the fixture file requested by the client."""
         server = t.cast(FixtureFileServer, self.server)
         server.requested_paths.append(self.path)
+        server.requested_authorizations.append(self.headers.get("Authorization"))
         fixture_path = server.files.get(self.path)
         if fixture_path is None:
             self.send_error(404)
@@ -79,12 +86,14 @@ class FixtureFileServer(ThreadingHTTPServer):
 
     files: dict[str, Path]
     requested_paths: list[str]
+    requested_authorizations: list[str | None]
 
     def __init__(self, files: dict[str, Path]) -> None:
         """Create a server that maps request paths to fixture files."""
         super().__init__(("127.0.0.1", 0), FixtureFileHandler)
         self.files = files
         self.requested_paths = []
+        self.requested_authorizations = []
 
     @property
     def base_url(self) -> str:
@@ -137,11 +146,11 @@ def _assert_no_unused_field_debug_output(output: str) -> None:
 
 def _eduv_clean(db: TypeDAL, supplier_gid: str = EDUV_PGQ_SUPPLIER_GID) -> None:
     ProductEd.where(supplier_gid=supplier_gid).delete()
-    rebuild_model(db, "product")
+    sync_model(db, "product")
     MethodEd.where(supplier_gid=supplier_gid).delete()
-    rebuild_model(db, "method")
+    sync_model(db, "method")
     SupplierEd.where(gid=supplier_gid).delete()
-    rebuild_model(db, "supplier")
+    sync_model(db, "supplier")
 
 
 @pytest.fixture
@@ -180,6 +189,77 @@ def test_eduv_products_fixtures_match_catalogue_schema(
         product_model.model_validate(row)
 
 
+def test_eduv_importer_sends_bearer_token_when_supplier_requires_one() -> None:
+    """A configured token URL makes the importer fetch an `eduv.catalogue` token and send it with each request."""
+    tokens = StaticEduVTokenProvider()
+
+    with _serve_files({"/v2/products": FIXTURE_DIR / "v2.0.0" / "products.json"}) as server:
+        importer = EduVImporter.with_injected(
+            base_url=f"{server.base_url}v2/",
+            supplier_gid=EDUV_PGQ_SUPPLIER_GID,
+            endpoint_token_url=SUPPLIER_AUTHORIZATION_SERVER,
+            endpoint_client_id=SUPPLIER_CLIENT_ID,
+            eduv_tokens=tokens,
+            auth_adapter=AuthAdapter.for_service("pytest.eduv_token"),
+        )
+        assert importer.fetch_products()
+
+    assert tokens.requests == [(SUPPLIER_AUTHORIZATION_SERVER, SUPPLIER_CLIENT_ID, "eduv.catalogue")]
+    assert server.requested_authorizations == [f"Bearer {FAKE_BEARER}"]
+
+
+def test_eduv_importer_receives_endpoint_settings_through_injection() -> None:
+    """Supplier endpoint settings passed to `run()` must reach the importer, not be dropped by `from_env`."""
+    importer = EduVImporter.with_injected(
+        base_url="https://supplier.test/api/edu-v/v2/",
+        endpoint_uses_pagination=True,
+        endpoint_token_url=SUPPLIER_AUTHORIZATION_SERVER,
+        endpoint_client_id=SUPPLIER_CLIENT_ID,
+        auth_adapter=AuthAdapter.for_service("pytest.eduv_settings"),
+    )
+
+    assert importer.endpoint_uses_pagination is True
+    assert importer.endpoint_token_url == SUPPLIER_AUTHORIZATION_SERVER
+    assert importer.endpoint_client_id == SUPPLIER_CLIENT_ID
+
+
+def test_eduv_importer_requires_client_id_when_supplier_requires_a_token() -> None:
+    """A token URL without the client id the supplier registered for us fails before any request is sent."""
+    tokens = StaticEduVTokenProvider()
+
+    with _serve_files({"/v2/products": FIXTURE_DIR / "v2.0.0" / "products.json"}) as server:
+        importer = EduVImporter.with_injected(
+            base_url=f"{server.base_url}v2/",
+            supplier_gid=EDUV_PGQ_SUPPLIER_GID,
+            endpoint_token_url=SUPPLIER_AUTHORIZATION_SERVER,
+            eduv_tokens=tokens,
+            auth_adapter=AuthAdapter.for_service("pytest.eduv_missing_client_id"),
+        )
+        with pytest.raises(EduVTokenError, match="client id"):
+            importer.fetch_products()
+
+    assert tokens.requests == []
+    assert server.requested_paths == []
+
+
+def test_eduv_importer_refuses_plain_http_endpoint_when_supplier_requires_a_token() -> None:
+    """The bearer token goes along with every product request, so a remote HTTP endpoint is refused up front."""
+    tokens = StaticEduVTokenProvider()
+    importer = EduVImporter.with_injected(
+        base_url="http://supplier.test/api/edu-v/v2/",
+        supplier_gid=EDUV_PGQ_SUPPLIER_GID,
+        endpoint_token_url=SUPPLIER_AUTHORIZATION_SERVER,
+        endpoint_client_id=SUPPLIER_CLIENT_ID,
+        eduv_tokens=tokens,
+        auth_adapter=AuthAdapter.for_service("pytest.eduv_plain_http_endpoint"),
+    )
+
+    with pytest.raises(EduVTokenError, match="must use https"):
+        importer.fetch_products()
+
+    assert tokens.requests == []
+
+
 def test_eduv_v2_importer_filters_fixture_products_by_endpoint_publisher() -> None:
     """Edu-V v2 importer should drop products whose publisher does not match the configured filter."""
     importer = EduVImporter.with_injected(
@@ -216,6 +296,22 @@ def test_eduv_paginated_products_collects_enveloped_pages(tmp_path: Path) -> Non
         "/products?start=2&limit=2",
         "/products?start=4&limit=2",
     ]
+
+
+def test_fetch_eduv_products_requests_fresh_headers_for_every_page(tmp_path: Path) -> None:
+    """Headers are built per page, so a bearer token can be renewed during a long paginated import."""
+    issued = iter(range(1, 10))
+    pages = {0: [{"productId": "first"}], 1: [{"productId": "second"}]}
+
+    with _serve_eduv_product_pages(tmp_path, pages, page_size=1) as server:
+        fetch_eduv_products(
+            URL(server.base_url) / "products",
+            uses_pagination=True,
+            page_size=1,
+            request_headers=lambda: {"Authorization": f"Bearer access-{next(issued)}"},
+        )
+
+    assert server.requested_authorizations == ["Bearer access-1", "Bearer access-2", "Bearer access-3"]
 
 
 @pytest.mark.parametrize(
@@ -404,6 +500,23 @@ def test_eduv_file_importer_filters_products_by_endpoint_publisher() -> None:
     assert methods[0]["name"] == "Biologie voor jou"
 
 
+def test_eduv_publisher_filter_ignores_case_and_spacing() -> None:
+    """A configured publisher still matches when the feed spells it with other case or spacing."""
+    payload = json.loads((FIXTURE_DIR / "v2.0.0" / "products.json").read_text())
+    importer = EduVFileImporter(
+        payload=payload,
+        version="v2",
+        supplier_gid=EDUV_PGQ_SUPPLIER_GID,
+        endpoint_publisher="  mALMberg ",
+    )
+
+    products = importer.fetch_products()
+
+    assert normalize_publisher_name(" Thieme  Meulenhoff ") == normalize_publisher_name("thieme meulenhoff")
+    assert normalize_publisher_name("ThiemeMeulenhoff") == normalize_publisher_name("Thiememeulenhoff")
+    assert [product["isbn"] for product in products] == ["9789402054958"]
+
+
 def test_eduv_file_importer_reports_invalid_rows_as_error_products() -> None:
     """An invalid uploaded row remains visible as a minimal error product."""
     payload = json.loads((FIXTURE_DIR / "v2.0.0" / "products.json").read_text())
@@ -501,6 +614,45 @@ def test_eduv_file_importer_archives_items_omitted_from_a_later_file(
     assert retained_product.available == "leverbaar"
     assert removed_product.available == "verwijderd"
     assert removed_method.available == "verwijderd"
+
+
+def test_queued_eduv_file_import_records_a_finished_run(
+    prepare_eduv_importer_data: Callable[[str], None],
+) -> None:
+    """A file import queued from the admin runs outside the web request and records its run."""
+    supplier_gid = str(uuid.uuid4())
+    job_key = str(uuid.uuid7())
+    payload = json.loads((FIXTURE_DIR / "v2.0.0" / "products.json").read_text())
+    prepare_eduv_importer_data(supplier_gid)
+
+    with database_context("pytest.pgq.eduv_file_job.setup"):
+        SupplierEd.insert(
+            gid=supplier_gid,
+            name="Queued Edu-V File Supplier",
+            email_domains=[f"{uuid.uuid4().hex}.example.test"],
+            endpoint_type="edu-v",
+            status_visions="compleet",
+        )
+
+    stats = EduVFileImporter.run_file(
+        {
+            "supplier_gid": supplier_gid,
+            "endpoint_publisher": None,
+            "payload": payload,
+            "version": "v2",
+            "filename": "catalogus.json",
+            "last_saved_by": "pytest (Edu-V bestand: catalogus.json)",
+            "mark_removed": False,
+            "job_key": job_key,
+        }
+    )
+
+    with database_context("pytest.pgq.eduv_file_job.check"):
+        run = ImporterRun.where(job_key=job_key).first_or_fail()
+
+    assert stats.products.new == 2
+    assert run.supplier_gid == supplier_gid
+    assert run.phase == "completed"
 
 
 def test_automatic_eduv_import_keeps_unrelated_supplier_items_available(
@@ -703,27 +855,79 @@ def test_kennisnet_supplier_import_only_marks_that_supplier_removed(
     assert replacement.available == "leverbaar"
 
 
-def test_kennisnet_import_rejects_duplicate_publisher_filters_before_download(
+@pytest.mark.parametrize(
+    ("redundant_inserted_first", "redundant_effdt"),
+    [
+        # The earlier effective date wins, even though the redundant supplier has the lower id.
+        (True, dt.datetime(2026, 2, 1)),
+        # With equal effective dates, the first inserted supplier_ed row (lowest id) wins.
+        (False, dt.datetime(2026, 1, 1)),
+    ],
+    ids=["earliest-effdt", "lowest-id-tie-break"],
+)
+def test_kennisnet_import_keeps_oldest_supplier_for_publisher_spelling_variants(
+    tmp_path: Path,
     prepare_eduv_importer_data: Callable[[str], None],
+    redundant_inserted_first: bool,
+    redundant_effdt: dt.datetime,
 ) -> None:
-    """Duplicate publisher routing is rejected before an authoritative Kennisnet scan."""
-    supplier_gids = [str(uuid.uuid4()), str(uuid.uuid4())]
-    for supplier_gid in supplier_gids:
-        prepare_eduv_importer_data(supplier_gid)
+    """Suppliers for spellings of one publisher don't abort the import; the oldest gets the rows."""
+    oldest_gid = str(uuid.uuid4())
+    redundant_gid = str(uuid.uuid4())
+    prepare_eduv_importer_data(oldest_gid)
+    prepare_eduv_importer_data(redundant_gid)
 
-    with database_context("pytest.pgq.kennisnet_import_duplicates.setup"):
-        for supplier_gid in supplier_gids:
+    oldest_supplier = (oldest_gid, "Noordhoff", dt.datetime(2026, 1, 1))
+    redundant_supplier = (redundant_gid, "noordhoff ", redundant_effdt)
+    if redundant_inserted_first:
+        suppliers = (redundant_supplier, oldest_supplier)
+    else:
+        suppliers = (oldest_supplier, redundant_supplier)
+
+    with database_context("pytest.pgq.kennisnet_import_variants.setup"):
+        for supplier_gid, publisher, effdt in suppliers:
             SupplierEd.insert(
                 gid=supplier_gid,
-                name=f"Duplicate {supplier_gid}",
+                name=f"Variant {publisher.strip()} {supplier_gid}",
                 email_domains=[f"{uuid.uuid4().hex}.example.test"],
                 endpoint_type="edu-v-kennisnet-v2",
-                endpoint_publisher="Duplicate Publisher",
+                endpoint_publisher=publisher,
                 status_visions="compleet",
+                effdt=effdt,
             )
 
-    with pytest.raises(ValueError, match="Duplicate Kennisnet publisher filters"):
-        KennisnetCatalogueImporter.run()
+    products_file = FIXTURE_DIR / "v2.0.0" / "products.json"
+    product_count = len(json.loads(products_file.read_text())["products"])
+    empty_page = tmp_path / "empty-products.json"
+    empty_page.write_text('{"products": []}', encoding="utf-8")
+
+    with _serve_files(
+        {
+            "/v2/products?start=0&limit=100": products_file,
+            f"/v2/products?start={product_count}&limit=100": empty_page,
+        }
+    ) as server:
+        job_key = str(uuid.uuid4())
+        KennisnetCatalogueImporter.run(base_url=server.base_url, job_key=job_key)
+
+    with database_context("pytest.pgq.kennisnet_import_variants.assert"):
+        run = ImporterRun.where(ImporterRun.job_key == job_key).first_or_fail()
+        oldest_products = Product.where(Product.supplier_gid == oldest_gid).collect()
+        redundant_products = Product.where(Product.supplier_gid == redundant_gid).collect()
+        redundant_warnings = (
+            ImporterRunEvent.where(run_gid=run.gid)
+            .where(event_type="warning")
+            .where(metric="eduv_supplier_redundant")
+            .collect()
+        )
+
+    assert run.success is True
+    assert len(oldest_products) == 1
+    assert not redundant_products
+    assert [warning.supplier_gid for warning in redundant_warnings] == [redundant_gid]
+    warning_message = str((redundant_warnings[0].details or {}).get("message"))
+    assert f"Variant Noordhoff {oldest_gid}" in warning_message
+    assert "Admin → Leveranciers" in warning_message
 
 
 @pytest.mark.parametrize(
@@ -860,6 +1064,28 @@ def test_eduv_v2_importer_run_imports_fixture_into_database(capsys: pytest.Captu
             happy_product = Product.where(Product.olid == olid.generate("isbn", "9789402054958")).first_or_fail()
             assert happy_product.available == "leverbaar"
             assert happy_product.recommended_price == 31.43
+            assert happy_product.recommended_price_excl == 29.65
+            assert happy_product.tiered_pricing == {
+                "price_type": "tier",
+                "tiers": [
+                    {"qty": 1, "price_excl": 29.65, "price_incl": 31.43},
+                    {"qty": 10, "price_excl": 27.5, "price_incl": 29.15},
+                    {"qty": 50, "price_excl": 25.0, "price_incl": 26.5},
+                ],
+            }
+
+            school_size_product = Product.where(
+                Product.name == "Getal en Ruimte 12e editie havo/vwo 4 digitale licentie"
+            ).first_or_fail()
+            assert school_size_product.recommended_price == 23.32
+            assert school_size_product.tiered_pricing == {
+                "price_type": "schoolSize",
+                "tiers": [
+                    {"qty": 1, "price_excl": 22.0, "price_incl": 23.32},
+                    {"qty": 100, "price_excl": 20.0, "price_incl": 21.2},
+                    {"qty": 500, "price_excl": 18.0, "price_incl": 19.08},
+                ],
+            }
 
             method = Method.where(Method.olid == olid.generate("method", "malmberg:biologie voor jou")).first_or_fail()
             assert method.physical_digital_mix == "mix"

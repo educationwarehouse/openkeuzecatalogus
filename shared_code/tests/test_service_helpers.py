@@ -8,7 +8,7 @@ from shared_code.infra.database import catch_errors
 from shared_code.modules.auth import AuthAdapter, AuthContext
 from shared_code.services.applog.contracts import ApplogEvent, Applogger
 from shared_code.util.env import bool_from_env
-from shared_code.util.time import normalize_timestamp
+from shared_code.util.time import normalize_timestamp, to_display_timezone
 
 
 def test_normalize_timestamp_from_datetime_returns_isoformat() -> None:
@@ -18,10 +18,17 @@ def test_normalize_timestamp_from_datetime_returns_isoformat() -> None:
 
 
 def test_normalize_timestamp_from_unix_timestamp_returns_isoformat() -> None:
-    """Numeric Unix timestamps should be converted to datetime then isoformat()."""
-    unix_ts = 0
-    expected = dt.datetime.fromtimestamp(unix_ts).isoformat()
-    assert normalize_timestamp(unix_ts) == expected
+    """Numeric Unix timestamps should be read as UTC, independent of the container timezone."""
+    assert normalize_timestamp(0) == "1970-01-01T00:00:00+00:00"
+
+
+def test_to_display_timezone_reads_naive_values_as_utc() -> None:
+    """Naive database values are UTC and become Dutch winter or summer time."""
+    winter = to_display_timezone(dt.datetime(2026, 1, 15, 23, 30))
+    summer = to_display_timezone(dt.datetime(2026, 7, 15, 22, 30))
+
+    assert (winter.date(), winter.hour, winter.utcoffset()) == (dt.date(2026, 1, 16), 0, dt.timedelta(hours=1))
+    assert (summer.date(), summer.hour, summer.utcoffset()) == (dt.date(2026, 7, 16), 0, dt.timedelta(hours=2))
 
 
 def test_bool_from_env_returns_default_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:

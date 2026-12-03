@@ -1,10 +1,10 @@
 """Reusable JSON import support for EddieGrid."""
 
+import dataclasses as dc
 import datetime as dt
 import json
 import typing as t
 import uuid
-from dataclasses import dataclass, field
 
 import pyjson5
 from typedal import TypeDAL
@@ -22,12 +22,12 @@ from shared_code.data_model.validators import validate_fields
 from shared_code.util.strings import format_preview_value
 
 
-@dataclass(frozen=True)
+@dc.dataclass(frozen=True)
 class JsonImportConfig:
     """Describe a table that may be imported through an EddieGrid."""
 
     table_name: str
-    defaults: AnyDict = field(default_factory=dict)
+    defaults: AnyDict = dc.field(default_factory=dict)
 
 
 class ImportRow(t.TypedDict, total=False):

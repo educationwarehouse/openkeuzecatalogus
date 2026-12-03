@@ -1,11 +1,14 @@
 """Core helpers used by migration support classes."""
 
 import contextlib
+import json
 import sys
 import typing as t
 
 import pydal
 import typedal
+from psycopg2 import sql
+from pydal.helpers.methods import bar_decode_string
 
 type DAL = pydal.DAL | typedal.TypeDAL
 
@@ -61,6 +64,43 @@ def convert_to_effdt_v1(db: DAL, table: str) -> None:
         ALTER TABLE {table_ed}
             ALTER COLUMN effdt SET DEFAULT utcnow();
     """)
+
+
+def convert_bar_list_column_to_text_array_v1(db: DAL, table: str, column: str) -> None:
+    """Turn a pydal `list:string` column (`|a|b|` text) into a native text array, keeping every row's values.
+
+    pydal's bar format escapes `|` inside values and pads some values, so each one is decoded with
+    pydal itself. The decoded lists go back in one UPDATE as JSON, which Postgres turns into arrays.
+    Empty lists stay `||` and become an empty array when the type changes.
+    """
+    table_name = sql.Identifier(table)
+    column_name = sql.Identifier(column)
+    connection = db._adapter.connection
+
+    select = sql.SQL("SELECT id, {column} FROM {table} WHERE {column} NOT IN ('', '||');").format(
+        table=table_name,
+        column=column_name,
+    )
+    rows = db.executesql(select.as_string(connection))
+    decoded = [{"id": row_id, "items": bar_decode_string(value)} for row_id, value in rows]
+
+    update = sql.SQL("""
+        UPDATE {table}
+           SET {column} = decoded.items::text
+          FROM jsonb_to_recordset(%(decoded)s::jsonb) AS decoded(id integer, items text[])
+         WHERE {table}.id = decoded.id;
+    """).format(table=table_name, column=column_name)
+    db.executesql(update.as_string(connection), placeholders={"decoded": json.dumps(decoded)})
+
+    alter = sql.SQL("""
+        ALTER TABLE {table}
+            ALTER COLUMN {column} DROP DEFAULT,
+            ALTER COLUMN {column} TYPE text[] USING (
+                CASE WHEN COALESCE({column}, '') IN ('', '||') THEN '{{}}' ELSE {column}::text[] END
+            ),
+            ALTER COLUMN {column} SET DEFAULT '{{}}';
+    """).format(table=table_name, column=column_name)
+    db.executesql(alter.as_string(connection))
 
 
 def is_materialized_view(db: DAL, name: str, scheme: str = "public") -> bool:

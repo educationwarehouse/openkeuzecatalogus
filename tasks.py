@@ -1,6 +1,7 @@
 """Project task runner commands."""
 
-import enum
+import base64
+import datetime as dt
 import json
 import os
 import pathlib
@@ -20,16 +21,22 @@ from pathlib import Path
 
 import edwh
 import edwh.tasks
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from dotenv import load_dotenv
 from edwh import DOCKER_COMPOSE
 from edwh.__about__ import __version__ as EDWH_VERSION
 from edwh.tasks import LintOutput, OutputMode, run_command_with_output, warn_plugin_version_check
 from ewok import Context, task
+from invoke.exceptions import Exit
 from tabulate import tabulate
 from termcolor import cprint
 from tqdm import tqdm
 
 # local:
+from shared_code.util.env.site_access import SITE_ACCESS_KEY, SiteAccess
+from shared_code.util.env.state_of_development import STATE_OF_DEVELOPMENT_KEY, StateOfDevelopment
 from task_support import py4web_call
 
 MINIMAL_REQUIRED_EDWH_VERSION = "1.10.0"
@@ -41,64 +48,25 @@ BOOTSTRAP_PATH = SHARED_CODE / "modules/css/bootstrap/"
 DEFAULT_UNSAFE_PASSWORD = "test"  # noqa: S105 only used locally on dev machines
 NON_IDENTIFIER_CHARS_RE = re.compile(r"[^0-9A-Za-z_]+")
 DUPLICATE_UNDERSCORES_RE = re.compile(r"_+")
+PRETTIER_INCLUDE = (
+    "**/*.js",
+    "**/*.ts",
+    "py4web/apps/*/assets/css/**/*.scss",
+    "**/*.md",
+)
+# Downloaded Bootstrap sources and tool caches are not ours to format; prettier only reads the root `.gitignore`.
+PRETTIER_EXCLUDE = (
+    "superset/**",
+    "venv/**",
+    "shared_code/modules/css/bootstrap/**",
+    ".pytest_cache/**",
+)
+PRETTIER_PATTERNS = shlex.join([*PRETTIER_INCLUDE, *(f"!{pattern}" for pattern in PRETTIER_EXCLUDE)])
 
 
-class classproperty[T](property):
-    """Combining classmethod + property was removed in 3.13 for some reason."""
-
-    # https://stackoverflow.com/questions/128573/using-property-on-classmethods
-    def __get__(self, owner_self: object | None, owner_cls: type[t.Any]) -> T:
-        """Called when the classproperty is accessed on a class or instance; resolves value from `owner_cls`."""
-        if fget := getattr(self, "fget", None):
-            # fget should exist but type checker says it could be none.
-            return t.cast(t.Callable[[type[t.Any]], T], fget)(owner_cls)
-        else:
-            raise AttributeError("Unreadable classproperty: missing fget")
-
-
-class StateOfDevelopment(enum.Enum):
-    """Environment mode enum used to gate behavior across development and production-like states."""
-
-    ONT = "Ontwikkel"
-    DEMO = "Demo"
-    TEST = "Test"
-    PRD = "Productie"
-
-    @classmethod
-    def from_env(cls) -> t.Self:
-        """Load enum value from `STATE_OF_DEVELOPMENT` key in .env."""
-        return cls[edwh.get_env_value("STATE_OF_DEVELOPMENT")]
-
-    @classmethod
-    def from_key(cls, key: str) -> t.Self:
-        """Get the enum value from a string key; same as StateOfDevelopment['ONT']."""
-        return cls[key]
-
-    @classmethod
-    def from_value(cls, value: str) -> t.Self:
-        """Get the enum value from a string value; same as StateOfDevelopment('Ontwikkel')."""
-        return cls(value)
-
-    @classproperty
-    def options(cls) -> list[str]:
-        """Return the enum options."""
-        return getattr(cls, "_member_names_", [])
-
-    def __str__(self) -> str:
-        """Use with `str(sod)`."""
-        return self.name
-
-    def __repr__(self) -> str:
-        """Use with `repr(sod)`."""
-        return f"StateOfDevelopment({self.value})"
-
-    def is_productie(self) -> bool:
-        """Is the state of development production-like?"""
-        return self.name in ("DEMO", "PRD")
-
-    def is_ontwikkel(self) -> bool:
-        """Is the state of development testing-like?"""
-        return self.name in ("ONT", "TEST")
+def state_of_development_from_dotenv() -> StateOfDevelopment:
+    """Load the state of development from the `STATE_OF_DEVELOPMENT` key in .env."""
+    return StateOfDevelopment.from_key(edwh.get_env_value(STATE_OF_DEVELOPMENT_KEY))
 
 
 def download_with_files_plugin(c: Context, download_url: str, output_file: Path, unpack: bool = False) -> bool:
@@ -134,6 +102,143 @@ def generate_jwt_key(c: Context, overwrite: bool = False) -> str:
         key_file.write_text(private_key)
 
     return private_key
+
+
+@task()
+def generate_eduv_placeholder_certificate(c: Context, overwrite: bool = False) -> None:
+    """Generate a self-signed Edu-V client certificate to publish on ONT/TEST until the PKIoverheid one arrives.
+
+    The JWKS endpoint ignores self-signed certificates on PRD, so this placeholder is never published there.
+    """
+    if not state_of_development_from_dotenv().is_ontwikkel():
+        print("Skipping Edu-V placeholder certificate: only used on ONT/TEST")
+        return
+
+    if edwh.get_env_value("EDUV_GENERATE_PLACEHOLDER_CERTIFICATE", default="1") == "0":
+        print("Skipping Edu-V placeholder certificate: using real certificates")
+        return
+
+    eduv_keys = Path("shared_keys") / "eduv"
+    eduv_keys.mkdir(parents=True, exist_ok=True)
+
+    key_file = eduv_keys / "placeholder.key"
+    certificate_file = eduv_keys / "placeholder.crt"
+
+    if certificate_file.exists() and not overwrite:
+        print(f"{certificate_file} already exists, use --overwrite to replace it")
+        return
+
+    c.run(
+        "openssl req -x509 -newkey rsa:3072 -nodes -days 365 "
+        f"-subj '/CN=Edu-V placeholder (not PKIoverheid)' -keyout {key_file} -out {certificate_file}"
+    )
+    edwh.tasks.set_permissions(c, "shared_keys", filepermissions=660, directorypermissions=2770)
+
+
+def load_eduv_certificate_chain(private_key_file: Path) -> list[x509.Certificate]:
+    """Validate a delivered RSA key pair and order its certificate chain."""
+    source = private_key_file.parent
+    delivery_name = private_key_file.name.removesuffix(" private key.pem")
+    certificate_file = source / f"{delivery_name}.pem"
+    chain_file = source / f"{delivery_name} certificate chain.pem"
+
+    private_key = serialization.load_pem_private_key(private_key_file.read_bytes(), password=None)
+    certificates = x509.load_pem_x509_certificates(certificate_file.read_bytes())
+    if chain_file.exists():
+        certificates.extend(x509.load_pem_x509_certificates(chain_file.read_bytes()))
+
+    if not isinstance(private_key, rsa.RSAPrivateKey):
+        raise ValueError("Edu-V requires an RSA private key.")
+
+    leaves = [cert for cert in certificates if cert.public_key() == private_key.public_key()]
+    if not leaves:
+        raise ValueError("The certificate does not match the private key.")
+
+    chain = [leaves[0]]
+    while chain[-1].issuer != chain[-1].subject:
+        issuers = [cert for cert in certificates if cert.subject == chain[-1].issuer and cert not in chain]
+        if not issuers:
+            break
+
+        issuer = issuers[0]
+        chain[-1].verify_directly_issued_by(issuer)
+        chain.append(issuer)
+
+    return chain
+
+
+@task()
+def install_eduv_certificate(c: Context, directory: str, name: str = "real") -> None:
+    """Install a delivered PEM certificate/key/chain from an extracted certificate folder."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name == "placeholder":
+        raise ValueError(
+            "Choose a signing-key name using letters, digits, underscores or hyphens, other than placeholder."
+        )
+
+    source = Path(directory).expanduser()
+    private_keys = list(source.glob("* private key.pem"))
+    if len(private_keys) != 1:
+        raise ValueError("Expected exactly one '* private key.pem' in the certificate folder.")
+
+    private_key_file = private_keys[0]
+    chain = load_eduv_certificate_chain(private_key_file)
+
+    destination = Path("shared_keys") / "eduv"
+    key_file = destination / f"{name}.key"
+    output_certificate = destination / f"{name}.crt"
+    if key_file.exists() or output_certificate.exists():
+        raise FileExistsError(f"{key_file} or {output_certificate} already exists; choose another --name.")
+
+    destination.mkdir(parents=True, exist_ok=True)
+    key_file.touch(mode=0o600)
+    key_file.write_bytes(private_key_file.read_bytes())
+    output_certificate.write_bytes(b"".join(cert.public_bytes(serialization.Encoding.PEM) for cert in chain))
+
+    edwh.set_env_value(Path(".env"), "EDUV_GENERATE_PLACEHOLDER_CERTIFICATE", "0")
+    edwh.set_env_value(Path(".env"), "EDUV_SIGNING_KEY_NAME", name)
+
+    for suffix in ("key", "crt"):
+        placeholder = destination / f"placeholder.{suffix}"
+        if placeholder.exists():
+            placeholder.rename(destination / f"placeholder.{suffix}.{uuid.uuid4().hex}.bak")
+
+    edwh.tasks.set_permissions(c, "shared_keys", filepermissions=660, directorypermissions=2770)
+    print(f"Installed {key_file} and {output_certificate}; updated .env and archived any placeholder.")
+    print("Run `edwh up` to apply the configuration.")
+
+
+def setup_eduv(c: Context, is_dev: bool, use_default: bool = False) -> None:
+    """Configure Edu-V signing files and report whether installation is needed."""
+    # pgq-scrapers bind-mounts this directory, and Compose refuses to start it while the source is missing
+    (Path("shared_keys") / "eduv").mkdir(parents=True, exist_ok=True)
+
+    if is_dev:
+        edwh.check_env(
+            key="EDUV_GENERATE_PLACEHOLDER_CERTIFICATE",
+            default="1",
+            comment="Generate a self-signed Edu-V placeholder on ONT/TEST? Set 0 if you have real certificates.",
+            allowed_values=("0", "1"),
+            force_default=use_default,
+        )
+
+    signing_key_name = edwh.check_env(
+        key="EDUV_SIGNING_KEY_NAME",
+        default="placeholder",
+        comment="Edu-V signing certificate filename without .key/.crt, inside shared_keys/eduv.",
+        force_default=use_default,
+    )
+
+    signing_key = Path("shared_keys") / "eduv" / f"{signing_key_name}.key"
+    signing_certificate = signing_key.with_suffix(".crt")
+    if signing_key_name != "placeholder" and signing_key.is_file() and signing_certificate.is_file():
+        print(f"Edu-V signing files already installed: {signing_key} and {signing_certificate}.")
+    else:
+        print("Have real Edu-V certificates? Extract the delivery, then run:")
+        print('  edwh local.install-eduv-certificate --directory "/path/to/extracted-folder"')
+        print("This finds the PEM files, assembles the chain, installs the key/certificate, updates .env")
+        print("and archives any placeholder. No manual copying or certificate-chain editing needed.")
+
+    generate_eduv_placeholder_certificate(c)
 
 
 @task()
@@ -253,6 +358,44 @@ def setup_ai(_: Context, sod: StateOfDevelopment, use_default: bool = False) -> 
         comment="API key for the selected AI provider.",
         force_default=use_default,
     )
+
+
+@task()
+def setup_install_profile(_: Context, sod: StateOfDevelopment, use_default: bool = False) -> None:
+    """Ask who may see this install, whether it runs the private app, and which Koppelpunt endpoint it reads."""
+    edwh.check_env(
+        key=SITE_ACCESS_KEY,
+        default=SiteAccess.default_for(sod).value,
+        comment="Who may see the site: public (everyone), login (any account) or members "
+        "(admins, acceptance testers and members of an organisation, supplier or teaching team).",
+        allowed_values=SiteAccess.options(),
+        force_default=use_default,
+    )
+
+    private_app_enabled = (
+        edwh.check_env(
+            key="PRIVATE_APP_ENABLED",
+            # the public mirror has no private app, matching the runtime detection
+            default="1" if Path("py4web/apps/private").is_dir() else "0",
+            comment="Run the private app (Visie-keuzemodule)? '0' hides it and every link to it.",
+            allowed_values=("1", "0"),
+            force_default=use_default,
+        )
+        == "1"
+    )
+    edwh.check_env(
+        key="PDF_WORKERS",
+        default="2" if private_app_enabled else "0",
+        comment="Number of vision-PDF workers; only the private app renders vision PDFs.",
+        force_default=use_default,
+    )
+
+    if sod.is_acceptatie():
+        edwh.check_env(
+            key="KENNISNET_CATALOGUE_BASE_URL",
+            default="",
+            comment="Koppelpunt ACC endpoint. Leave empty to use the production endpoint.",
+        )
 
 
 @task()
@@ -623,6 +766,31 @@ def import_publishers(c: Context) -> None:
     print(f"{len(imported_publishers)} uitgevers geïmporteerd.")
 
 
+@task()
+def export_visions(c: Context, organisations: str, output: str = "") -> None:
+    """Export the decision-process visions below the given comma-separated boards or schools to an Excel file."""
+    organisation_names = [name.strip() for name in organisations.split(",") if name.strip()]
+    if not organisation_names:
+        raise Exit("Geef minstens één bestuur of school op, bijvoorbeeld: --organisations 'Naam1,Naam2'", code=1)
+
+    result = py4web_call(c, "export_visions", args={"organisations": organisation_names})
+
+    output_path = Path(output or f"visies-{dt.date.today().isoformat()}.xlsx")
+    output_path.write_bytes(base64.b64decode(result["content"]))
+
+    rows = [
+        (
+            organisation["organisation"],
+            organisation["organisation_type"],
+            organisation["processes"],
+            organisation["theme_rows"],
+        )
+        for organisation in result["organisations"]
+    ]
+    print(tabulate(rows, headers=("Organisatie", "Type", "Processen", "Themaregels"), tablefmt="rounded_outline"))
+    print(f"Geschreven naar {output_path.resolve()}")
+
+
 def _setup_error_signals(hostname: str, is_dev: bool, use_default: bool) -> None:
     """Configure error-ticket delivery and its backend-specific settings."""
     error_signal_backend = edwh.check_env(
@@ -688,10 +856,10 @@ def setup(c: Context) -> None:
     )
 
     _state_of_development = edwh.check_env(
-        key="STATE_OF_DEVELOPMENT",
+        key=STATE_OF_DEVELOPMENT_KEY,
         default="",
-        comment="ontwikkel: ONT|test: TEST|demo: DEMO|productie: PRD",
-        allowed_values=StateOfDevelopment.options,
+        comment="ontwikkel: ONT|test: TEST|acceptatie: ACC|productie: PRD",
+        allowed_values=StateOfDevelopment.options(),
     )
 
     state_of_development = StateOfDevelopment.from_key(_state_of_development)
@@ -1037,23 +1205,37 @@ def setup(c: Context) -> None:
             force_default=use_default,
         )
 
-    edwh.check_env(
-        key="ENTREE_CLIENT_ENDPOINT",
-        default="oidcng.entree.kennisnet.nl" if state_of_development.is_productie() else "oidcng.entree-s.kennisnet.nl",
-        comment="Kennisnet Entree OIDC endpoint "
-        "(oidcng.entree.kennisnet.nl for production, oidcng.entree-s.kennisnet.nl for development).",
-        force_default=use_default,
+    entree_enabled = (
+        edwh.check_env(
+            key="ENTREE_ENABLED",
+            default="0" if state_of_development.is_acceptatie() else "1",
+            comment="Allow login through Kennisnet Entree? Off by default on acceptance installs, "
+            "which are invitation-only.",
+            allowed_values=("1", "0"),
+            force_default=use_default,
+        )
+        == "1"
     )
-    edwh.check_env(
-        key="ENTREE_CLIENT_ID",
-        default="",
-        comment="Kennisnet Entree Client ID for OIDC authentication.",
-    )
-    edwh.check_env(
-        key="ENTREE_CLIENT_SECRET",
-        default="",
-        comment="Kennisnet Entree Client Secret for OIDC authentication.",
-    )
+    if entree_enabled:
+        edwh.check_env(
+            key="ENTREE_CLIENT_ENDPOINT",
+            default="oidcng.entree.kennisnet.nl"
+            if state_of_development.is_productie()
+            else "oidcng.entree-s.kennisnet.nl",
+            comment="Kennisnet Entree OIDC endpoint "
+            "(oidcng.entree.kennisnet.nl for production, oidcng.entree-s.kennisnet.nl for development).",
+            force_default=use_default,
+        )
+        edwh.check_env(
+            key="ENTREE_CLIENT_ID",
+            default="",
+            comment="Kennisnet Entree Client ID for OIDC authentication.",
+        )
+        edwh.check_env(
+            key="ENTREE_CLIENT_SECRET",
+            default="",
+            comment="Kennisnet Entree Client Secret for OIDC authentication.",
+        )
 
     setup_migrate_seed(c, use_default=use_default)
     setup_testing_snapshot(c, use_default=use_default)
@@ -1063,6 +1245,7 @@ def setup(c: Context) -> None:
 
     setup_smtp(c, dotenv_path, sod=str(state_of_development))
     setup_ai(c, state_of_development, use_default=use_default)
+    setup_install_profile(c, state_of_development, use_default=use_default)
     setup_image_storage(c, state_of_development, use_default=use_default)
     uptimerobot_autoadd(c)
 
@@ -1077,6 +1260,8 @@ def setup(c: Context) -> None:
     edwh.tasks.set_permissions(c, "shared_user_storage", filepermissions=660, directorypermissions=2770)
 
     generate_jwt_key(c)
+
+    setup_eduv(c, is_dev=is_dev, use_default=use_default)
     bundler_build(c)
 
     print("Use `edwh up` to start docker containers.")
@@ -1175,6 +1360,16 @@ def lint_tsc(ctx: Context, mode: OutputMode = "cli") -> bool:
     )
 
 
+def lint_prettier(ctx: Context, mode: OutputMode = "cli") -> bool:
+    """Check that the files formatted by `edwh fmt` are Prettier-formatted."""
+    if not (bunx := ensure_bun(ctx)):
+        return False
+
+    return run_command_with_output(
+        ctx, f"{shlex.quote(bunx)} prettier --check --log-level warn {PRETTIER_PATTERNS}", mode=mode, tool="prettier"
+    )
+
+
 def lint_fixmes(ctx: Context, mode: OutputMode = "cli") -> bool:
     """Fail when source comments contain FIXME markers."""
     return run_command_with_output(
@@ -1192,9 +1387,7 @@ def lint_fixmes(ctx: Context, mode: OutputMode = "cli") -> bool:
 def fmt_prettier(ctx: Context) -> bool | None:
     """Format JavaScript, TypeScript, application SCSS, and Markdown files with Prettier."""
     if bunx := ensure_bun(ctx):
-        patterns = "'**/*.js' '**/*.ts' 'py4web/apps/*/assets/css/**/*.scss' '**/*.md' '!superset/**' '!venv/**'"
-
-        return edwh.tasks.run_pty_ok(ctx, bunx, f"prettier --write {patterns} > /dev/null")
+        return edwh.tasks.run_pty_ok(ctx, bunx, f"prettier --write {PRETTIER_PATTERNS} > /dev/null")
     else:
         return None
 
@@ -1213,7 +1406,7 @@ def lint(ctx: Context) -> LintOutput:
     mode: OutputMode = result["mode"]
 
     success = dict(result["results"]) | {
-        "formatting (ruff)": lint_ruff_fmt(ctx, mode=mode),
+        "formatting (ruff, prettier)": all((lint_ruff_fmt(ctx, mode=mode), lint_prettier(ctx, mode=mode))),
         "type checking (tsc)": lint_tsc(ctx, mode=mode),
         "fixme": lint_fixmes(ctx, mode=mode),
         "custom rules": run_command_with_output(ctx, "edwh linting.custom", mode=mode, tool="custom rules"),

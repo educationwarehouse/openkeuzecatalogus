@@ -9,6 +9,7 @@ from shared_code.modules.school_subjects import (
     preferred_spelling,
     school_subject_name_lookup,
 )
+from shared_code.util.lists import uniq
 from shared_code.util.queries import falsey_query
 
 from .definitions import DynamicFieldFilterDefinition, as_flat_value_list, flatten_filter_values
@@ -53,8 +54,8 @@ class SchoolSubjectFilterDefinition(DynamicFieldFilterDefinition):
     def parse(self) -> list[str] | None:
         """Canonicalize selected names and aliases, preserving selection order."""
         values = as_flat_value_list(self.context.params.get(self.slug))
-        normalized = dict.fromkeys(self.option_value(value) for value in values if value.strip())
-        return list(normalized) or None
+        normalized = uniq(self.option_value(value) for value in values if value.strip())
+        return normalized or None
 
     def counts(self, builder: QueryBuilder[t.Any]) -> dict[str, int]:
         """Count each material once per option using the same canonical groups."""

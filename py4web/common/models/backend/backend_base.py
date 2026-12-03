@@ -9,6 +9,8 @@ from shared_code.modules.catalogus_settings import CatalogusSettings
 from shared_code.modules.comparison import ComparisonBackend
 from shared_code.modules.decision_processes import DecisionProcessBackend
 from shared_code.modules.favorites import FavoritesBackend
+from shared_code.modules.features import Features
+from shared_code.modules.link_tracking import LinkTracking
 from shared_code.modules.methods import MethodBackend
 from shared_code.modules.organisations import OrganisationBackend
 from shared_code.modules.products import ProductBackend
@@ -52,6 +54,8 @@ class Py4webBackend(BackendBase):
     # shared rather than private-only: the admin app manages teams and processes too
     decision_processes: DecisionProcessBackend
     favorites: FavoritesBackend
+    features: Features
+    link_tracking: LinkTracking
     methods: MethodBackend
     organisations: OrganisationBackend
     products: ProductBackend

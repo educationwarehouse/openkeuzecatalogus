@@ -29,11 +29,12 @@ from shared_code.modules.auth.password_reset import (
     validate_reset_password_token,
 )
 from shared_code.util.email import normalize_email_for_lookup
+from shared_code.util.env.site_access import SiteAccess
 
 from ... import settings
 from ..entree import setup_entree_plugin
 from .auth_enforcer import LoginRedirectAuthEnforcer
-from .auth_forms import LoggingAuthForms
+from .auth_forms import INVITATION_ONLY_ERROR, LoggingAuthForms
 from .backend_base import Py4webBackend
 
 ALLOWED_ACTIONS = [
@@ -186,7 +187,7 @@ class AppAuth(Auth):
             settings.ENTREE_CLIENT_ENDPOINT and settings.ENTREE_CLIENT_ID and settings.ENTREE_CLIENT_SECRET
         )
 
-        if settings.ENTREE_FAKE or production_entree:
+        if settings.ENTREE_ENABLED and (settings.ENTREE_FAKE or production_entree):
             setup_entree_plugin(backend.entree_oauth, auth)
 
         auth.param.formstyle = FormStyleBootstrap5  # will be replaced via EddieFormStyle.bind_auth() later
@@ -329,6 +330,24 @@ class AppAuth(Auth):
         if token:
             mark_reset_password_expiry(token)
         return token
+
+    def register(
+        self,
+        fields: AnyDict,
+        send: bool = True,
+        next: str = "",
+        validate: bool = True,
+        route: str | None = None,
+    ) -> AnyDict:
+        """Only create accounts on a members-only site for invited people and known organisation domains.
+
+        The register form shows the returned errors on its fields, so nothing is stored.
+        """
+        email = str(fields.get("email") or "")
+        if settings.SITE_ACCESS is SiteAccess.MEMBERS and not self.backend.auth_support.may_join_members_site(email):
+            return {"errors": {"email": INVITATION_ONLY_ERROR}}
+
+        return super().register(fields, send=send, next=next, validate=validate, route=route)
 
     def get_or_register_user(self, user: AnyDict) -> AnyDict | None:
         """Attach a new federative identity to its existing local account when available."""

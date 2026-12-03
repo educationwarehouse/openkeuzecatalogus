@@ -1,9 +1,10 @@
 # standalone file so it's a fresh database context
+import datetime as dt
 import uuid
 
 from typedal import TypeDAL
 
-from shared_code.data_model import Method, Product, SupplierEd
+from shared_code.data_model import Method, Product, ProductEd, SupplierEd
 from shared_code.modules.scrapers.flow import ImportFlow
 from shared_code.modules.scrapers.types import ImportPriority
 from shared_code.util.olid import generate, generate_supplier_olid
@@ -115,3 +116,97 @@ def test_import_methods_and_products_marks_missing_rows_as_removed(
     removed_product = Product.where(Product.olid == removed_product_olid).first_or_fail()
     assert removed_method.available == "verwijderd"
     assert removed_product.available == "verwijderd"
+
+
+def test_mark_removed_does_not_reactivate_product_archived_under_other_supplier(
+    migrated_db_per_file: None,
+    db_per_file: TypeDAL,
+) -> None:
+    """A product archived under a duplicate supplier must stay archived when its olid is imported again."""
+    flow = ImportFlow.with_injected(db=db_per_file)
+
+    supplier_gids = []
+    for name in ("Edu-V Supplier", "Archived Duplicate Supplier"):
+        supplier_gid = str(uuid.uuid4())
+        SupplierEd.insert(
+            gid=supplier_gid,
+            name=name,
+            olid=generate_supplier_olid(supplier_gid),
+            email_domains=[f"{uuid.uuid4().hex}.example.test"],
+            endpoint_type="none",
+            status_visions="compleet",
+        )
+        supplier_gids.append(supplier_gid)
+    db_per_file.commit()
+
+    supplier_gid, duplicate_supplier_gid = supplier_gids
+    method_gid = str(uuid.uuid4())
+    archived_product_gid = str(uuid.uuid4())
+    method_olid = generate("method", method_gid)
+    product_olid = generate("product", archived_product_gid)
+    method = {
+        "gid": method_gid,
+        "supplier_gid": supplier_gid,
+        "olid": method_olid,
+        "name": "Gedeelde Methode",
+        "available": "leverbaar",
+    }
+
+    flow.import_methods_and_products(
+        methods=[method],
+        products=[
+            {
+                "gid": archived_product_gid,
+                "supplier_gid": supplier_gid,
+                "olid": product_olid,
+                "name": "Gearchiveerd Product",
+                "available": "leverbaar",
+                "method_gid": method_gid,
+                "method_olid": method_olid,
+            }
+        ],
+        prio=ImportPriority.IMPORTER_OK,
+        last_saved_by="pytest.scrapers.removed",
+        mark_removed=True,
+        removed_supplier_gid=supplier_gid,
+    )
+
+    # An admin archives the product while it is filed under the duplicate supplier.
+    ProductEd.insert(
+        gid=archived_product_gid,
+        supplier_gid=duplicate_supplier_gid,
+        olid=product_olid,
+        name="Gearchiveerd Product",
+        available="leverbaar",
+        method_gid=method_gid,
+        prio=ImportPriority.IMPORTER_OK,
+        effstatus=False,
+        effdt=dt.datetime.now(),
+        last_saved_by="pytest.admin",
+    )
+    db_per_file.commit()
+    assert Product.where(Product.gid == archived_product_gid).count() == 0
+
+    stats = flow.import_methods_and_products(
+        methods=[method],
+        products=[
+            {
+                "supplier_gid": supplier_gid,
+                "olid": product_olid,
+                "name": "Gearchiveerd Product",
+                "available": "leverbaar",
+                "method_olid": method_olid,
+            }
+        ],
+        prio=ImportPriority.IMPORTER_OK,
+        last_saved_by="pytest.scrapers.removed",
+        mark_removed=True,
+        removed_supplier_gid=supplier_gid,
+    )
+
+    assert stats.products.removed == 0
+    assert Product.where(Product.gid == archived_product_gid).count() == 0
+
+    reimported_product = Product.where(Product.olid == product_olid).first_or_fail()
+    assert reimported_product.gid != archived_product_gid
+    assert reimported_product.supplier_gid == supplier_gid

@@ -103,6 +103,8 @@ class GridTranslator:
         "Delete": "Verwijderen",
         "New": "Nieuw",
         "Submit": "Opslaan",
+        "Previous": "Vorige",
+        "Next": "Volgende",
     }
 
     def __call__(self, string: str) -> str:
@@ -159,8 +161,10 @@ class SmartGrid[T: TableWithGid](Grid):
         footer_elements: GridHeaderFooterElements = None,
         groupby: GridGroupBy = None,
         json_import: JsonImportConfig | None = None,
+        text_search: t.Callable[[str], Query] | None = None,
+        count_cap: int | None = None,
     ) -> None:
-        """Initialize grid state, callbacks, filters, and request-specific wiring."""
+        """Initialize the grid; count_cap bounds counted matches, not scanned rows."""
         self.callbacks = {
             "insert": list(after_insert) + ([functools.partial(after_change_applog, "insert")] if with_applog else []),
             "update": list(after_update) + ([functools.partial(after_change_applog, "update")] if with_applog else []),
@@ -188,6 +192,7 @@ class SmartGrid[T: TableWithGid](Grid):
             limit=limit,
             formstyle=formstyle,
             search_filters=search_filters,
+            text_search=text_search,
         )
 
         # overwrite with changes from search form:
@@ -235,6 +240,8 @@ class SmartGrid[T: TableWithGid](Grid):
             grid_class_style=grid_class_style,
             T=GridTranslator(),
             groupby=groupby,
+            count_cap=count_cap,
+            count_matches=not search.data.get("q", "").strip(),
         )
 
         # note: some functions like .render() run AFTER the on_success -> auth may not be available.

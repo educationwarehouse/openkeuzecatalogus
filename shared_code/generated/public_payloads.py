@@ -2,6 +2,7 @@
 
 import datetime as dt
 import typing as t
+from shared_code.data_model.constants import ProductTieredPricing
 
 class PublicMethod(t.TypedDict, total=False):
     """Generated public payload for Method."""
@@ -47,6 +48,8 @@ class PublicProduct(t.TypedDict, total=False):
     level_x_year: list[str]
     sample_copies_link: str
     recommended_price: float
+    recommended_price_excl: float
+    tiered_pricing: ProductTieredPricing | None
     weight: float
     dimensions: str
     demo_environment_link: str

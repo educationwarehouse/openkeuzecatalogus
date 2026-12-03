@@ -31,13 +31,14 @@ from .location_product_usage_report import LocationProductUsageReport
 from .method import Method, MethodEd
 from .organisation import Organisation, OrganisationEd
 from .product import Product, ProductEd
-from .rbac import Identity, Membership, RecursiveMembers
+from .rbac import Identity, Membership, RecursiveMembers, RecursiveMemberships
 from .school_subject import SchoolSubject, SchoolSubjectEd
 from .search_rank_weight import SearchRankWeight, SearchRankWeightEd
 from .static_content import StaticContent
-from .supplier import Supplier, SupplierEd
+from .supplier import Supplier, SupplierEd, SupplierParticipation
 from .tagged import Tagged, TaggedEd
 from .timeline_event import TimelineEvent
+from .tracked_link import TrackedLink, TrackedLinkClick, TrackedLinkEntityKind
 from .vision import Vision, VisionEd
 from .vision_theme_definition import VisionThemeDefinition, VisionThemeDefinitionEd
 
@@ -82,6 +83,7 @@ __all__ = [
     "Product",
     "ProductEd",
     "RecursiveMembers",
+    "RecursiveMemberships",
     "SchoolSubject",
     "SchoolSubjectEd",
     "SearchRankWeight",
@@ -90,9 +92,13 @@ __all__ = [
     "StaticContent",
     "Supplier",
     "SupplierEd",
+    "SupplierParticipation",
     "Tagged",
     "TaggedEd",
     "TimelineEvent",
+    "TrackedLink",
+    "TrackedLinkClick",
+    "TrackedLinkEntityKind",
     "Vision",
     "VisionEd",
     "VisionThemeDefinition",

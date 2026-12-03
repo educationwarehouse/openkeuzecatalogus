@@ -16,6 +16,7 @@ from shared_code.modules.auth import AuthAdapter
 from shared_code.services.applog.contracts import ApplogEvent, Applogger, ApplogSignal
 from shared_code.services.applog.deque import DequeApplogger
 from shared_code.util.lists import batch_deque
+from shared_code.util.time import utcnow
 
 
 class AuditLogStats(t.TypedDict):
@@ -45,7 +46,7 @@ def save_applog_evidence(session: str | UUID | None, source: ApplogEvent) -> Evi
 def audit_log_stats() -> AuditLogStats:
     """Return aggregate applog counters for the admin logs overview."""
     total = Signal.count()
-    last_24h = Signal.where(Signal.ts >= (dt.datetime.now() - dt.timedelta(days=1))).count()
+    last_24h = Signal.where(Signal.ts >= (utcnow() - dt.timedelta(days=1))).count()
     admin_actions = Signal.where(name="admin-action").count()
     return {
         "total": total,

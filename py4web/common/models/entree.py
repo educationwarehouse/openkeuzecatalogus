@@ -7,11 +7,12 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from py4web.utils.auth import Auth
 from py4web.utils.auth_plugins import OAuth2
 
-from py4web import HTTP, URL, redirect, request
+from py4web import HTTP, URL, redirect
 from shared_code.infra.web import PY4WEB_URL
 from shared_code.services.entree import EntreeOAuthService
 
 from .. import settings
+from .redirects import find_next
 
 if t.TYPE_CHECKING:
     from .backend.auth_cls import AppAuth
@@ -141,7 +142,8 @@ class OAuth2Kennisnet(OAuth2):
     def handle_request(self, auth: AppAuth, path: str, get_vars: dict, post_vars: dict) -> None:
         """Preserve explicit next targets while leaving the default redirect role-aware."""
         if path == "login":
-            if next_url := request.query.get("next"):
+            # only local or app-domain targets: an unchecked `next` would send people off-site after login
+            if next_url := find_next(default=""):
                 auth.session["_next"] = next_url
             else:
                 auth.session.pop("_next", None)

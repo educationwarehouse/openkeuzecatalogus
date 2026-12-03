@@ -8,7 +8,8 @@ import typing as t
 from endow import Service
 
 from shared_code.data_model import Product
-from shared_code.infra.database import DatabaseContext, database_context, rebuild_model
+from shared_code.data_model.tables import ImporterRun, ImporterRunEvent
+from shared_code.infra.database import DatabaseContext, database_context, sync_model
 from shared_code.infra.database.bulk_operations import bulk_operation_context
 from shared_code.modules.auth import AuthAdapter
 from shared_code.modules.scrapers.errors import ImportWarningCode
@@ -25,7 +26,8 @@ from shared_code.modules.scrapers.types import (
     ImportVision,
 )
 from shared_code.services import Applogger, ImageStorage
-from shared_code.services.images import ImageStorageError
+from shared_code.services.images import ImageDownloadError, ImageStorageError
+from shared_code.util.time import utcnow
 
 
 class ImportRunExtras(t.TypedDict, total=False):
@@ -34,6 +36,8 @@ class ImportRunExtras(t.TypedDict, total=False):
     base_url: str
     endpoint_publisher: str | None
     endpoint_uses_pagination: bool
+    endpoint_token_url: str | None
+    endpoint_client_id: str | None
     supplier_gid: str | None
     endpoint_type: str | None
     job_key: str | None
@@ -59,12 +63,17 @@ class AbstractImporter(Service, abc.ABC):
     last_saved_by: str | None = None
     supplier_gid: str | None = None
     run_gid: str | None = None
+    progress_event_gid: str | None = None
     removed_supplier_gids: set[str] | None = None
+    # Image URLs are committed per batch, so the status page shows progress and finished uploads survive a crash.
+    image_batch_size = 100
 
     def __init__(self, **_: t.Any) -> None:
         """Ignore constructor extras that individual importers may accept."""
         super().__init__()
         self._warnings: list[ImportRunWarningStat] = []
+        # source image URL -> failure reason, so one broken URL is downloaded once per run
+        self._failed_image_urls: dict[str, str] = {}
 
     @abc.abstractmethod
     def fetch_methods(self) -> list[ImportMethod]:
@@ -89,8 +98,34 @@ class AbstractImporter(Service, abc.ABC):
         return None
 
     def after_methods_and_products_import(self, stats: ImportStats) -> None:
-        """Run after methods and products import."""
-        return None
+        """Expose the saved catalogue counts while the (slow) image uploads continue."""
+        self.start_image_progress(stats)
+
+    def start_image_progress(self, stats: ImportStats, **details: int) -> None:
+        """Move the run to its image phase and create the live progress event the status page polls."""
+        if not self.run_gid:
+            return
+
+        ImporterRun.where(ImporterRun.gid == self.run_gid).update(phase="images")
+        self.progress_event_gid = ImporterRunEvent.insert(
+            run_gid=self.run_gid,
+            event_type="progress",
+            metric="live",
+            entity_type="import",
+            value=0,
+            details={
+                "methods_seen": stats.methods.seen,
+                "methods_issues": stats.methods.issues,
+                "products_seen": stats.products.seen,
+                "products_issues": stats.products.issues,
+            }
+            | details,
+        ).gid
+        self.db.commit()
+
+    def report(self, message: str) -> None:
+        """Print one concise progress update for the queue worker log."""
+        print(f"[{self.source}] {message}", flush=True)
 
     def after_import(self, stats: ImportStats) -> None:
         """Run after all import steps."""
@@ -148,61 +183,119 @@ class AbstractImporter(Service, abc.ABC):
         stats.visions = vision_stats
         return stats
 
-    def sync_images_to_cdn(self) -> CdnImageUploadStats:
-        """Store imported product images and persist their resulting public URLs."""
+    def _upload_image_once(self, upload_key: str, source_url: str) -> str:
+        """Upload a source image, failing fast for a URL whose download already failed earlier in this run.
+
+        Only download failures are remembered: they belong to the source URL. A storage upload
+        failure can be transient and says nothing about the URL, so other products retry it.
+        """
+        if (failure := self._failed_image_urls.get(source_url)) is not None:
+            raise ImageDownloadError(failure)
+
+        try:
+            _, image_url = self.image_storage.upload_from_url(upload_key, source_url)
+        except ImageDownloadError as error:
+            self._failed_image_urls[source_url] = str(error)
+            raise
+
+        return image_url
+
+    def _sync_product_image(self, product: Product, stats: CdnImageUploadStats) -> bool:
+        """Store one product image on the CDN; return whether its image URL changed."""
+        if not product.gid or not product.image_url:
+            stats.skipped += 1
+            return False
+
+        if self.image_storage.is_file_url(product.image_url):
+            stats.skipped += 1
+            return False
+
+        try:
+            stats.attempted += 1
+            image_url = self._upload_image_once(product.isbn or product.gid, product.image_url)
+        except ImageStorageError as error:
+            stats.failed += 1
+            self._warn_import(
+                warning_code=ImportWarningCode.IMAGE_UPLOAD_FAILED,
+                message=f"Could not store image for product {product.gid}: {error}",
+                product_name=product.name,
+                reason=str(error),
+                source_url=product.image_url,
+                entity_type="product",
+                entity_gid=product.gid,
+                entity_olid=product.olid,
+            )
+            return False
+
+        stats.uploaded += 1
+
+        self.flow.insert_into_effdt_if_changed_for_prio(
+            Product,
+            product.gid,
+            {"image_url": image_url},
+            prio=self.priority,
+            last_saved_by=self.last_saved_by or self.source,
+        )
+        return True
+
+    def _record_image_progress(self, processed: int, total: int) -> None:
+        """Store how many images of the current supplier are done, for the status page."""
+        if not self.progress_event_gid:
+            return
+
+        event = ImporterRunEvent.where(ImporterRunEvent.gid == self.progress_event_gid).first()
+        assert event, "The live progress event should exist while its import is running"
+
+        details = (event.details or {}) | {"images_processed": processed, "images_total": total}
+        ImporterRunEvent.where(ImporterRunEvent.gid == self.progress_event_gid).update(details=details)
+        self.db.commit()
+
+    def sync_images_to_cdn(self, product_olids: set[str] | None = None) -> CdnImageUploadStats:
+        """Store imported product images and persist their resulting public URLs.
+
+        With `product_olids`, only those products are handled: an import should not retry
+        images of the supplier's products that were not part of it. A source URL that fails
+        is not downloaded again in the same run, because feeds often reuse one (broken)
+        image URL, such as a publisher logo, for thousands of products.
+        """
         stats = CdnImageUploadStats()
         if not self.supplier_gid:
             return stats
 
-        products = Product.where(Product.supplier_gid == self.supplier_gid).select(
-            Product.gid,
-            Product.olid,
-            Product.isbn,
-            Product.name,
-            Product.image_url,
-        )
-        updated_images = False
+        query = Product.supplier_gid == self.supplier_gid
+        if product_olids is not None:
+            query &= Product.olid.belongs(list(product_olids))
 
-        for product in products:
-            if not product.gid or not product.image_url:
-                stats.skipped += 1
-                continue
-
-            if self.image_storage.is_file_url(product.image_url):
-                stats.skipped += 1
-                continue
-
-            try:
-                stats.attempted += 1
-                upload_key = product.isbn or product.gid
-                _, image_url = self.image_storage.upload_from_url(upload_key, product.image_url)
-            except ImageStorageError as error:
-                stats.failed += 1
-                self._warn_import(
-                    warning_code=ImportWarningCode.IMAGE_UPLOAD_FAILED,
-                    message=f"Could not store image for product {product.gid}: {error}",
-                    product_name=product.name,
-                    reason=str(error),
-                    source_url=product.image_url,
-                    entity_type="product",
-                    entity_gid=product.gid,
-                    entity_olid=product.olid,
-                )
-                continue
-
-            stats.uploaded += 1
-
-            self.flow.insert_into_effdt_if_changed_for_prio(
-                Product,
-                product.gid,
-                {"image_url": image_url},
-                prio=self.priority,
-                last_saved_by=self.last_saved_by or self.source,
+        products = (
+            Product.where(query)
+            .select(
+                Product.gid,
+                Product.olid,
+                Product.isbn,
+                Product.name,
+                Product.image_url,
             )
-            updated_images = True
+            .collect()
+        )
+        total = len(products)
+        self._record_image_progress(0, total)
 
-        if updated_images:
-            rebuild_model(self.db, "product")
+        changed_images = False
+        for processed, product in enumerate(products, start=1):
+            if self._sync_product_image(product, stats):
+                changed_images = True
+
+            if processed % self.image_batch_size and processed != total:
+                continue
+
+            # committed `_ed` rows survive a crash; the next import's product sync brings them into the model
+            self.db.commit()
+            self._record_image_progress(processed, total)
+            self.report(f"Images {processed}/{total}: {stats.uploaded} uploaded, {stats.failed} failed")
+
+        # one model sync for the whole run: each sync re-evaluates every active product row
+        if changed_images:
+            sync_model(self.db, "product")
             self.db.commit()
 
         return stats
@@ -229,7 +322,7 @@ class AbstractImporter(Service, abc.ABC):
         self.after_methods_and_products_import(stats)
         vision_stats = self.import_visions()
 
-        stats.image_uploads = self.sync_images_to_cdn()
+        stats.image_uploads = self.sync_images_to_cdn(product_olids=stats.imported_product_olids)
 
         stats.visions = vision_stats.visions
         self.after_import(stats)
@@ -305,7 +398,7 @@ class AbstractImporter(Service, abc.ABC):
     ) -> ImportStats:
         """Serialize the complete import, including image updates and reporting."""
         # All runtime model rebuilds belong to this lifecycle. Lock before even
-        # reading supplier data, not only at rebuild_model() after taking locks.
+        # reading supplier data, not only at sync_model() after taking locks.
         with bulk_operation_context(self.db):
             return self._try_import_into_db(
                 prio=prio,
@@ -322,7 +415,7 @@ class AbstractImporter(Service, abc.ABC):
         **extras: t.Unpack[ImportRunExtras],
     ) -> ImportStats:
         """Run the import flow and persist a durable finished-run record."""
-        started_at = dt.datetime.now()
+        started_at = utcnow()
 
         supplier_gid = extras.get("supplier_gid")
         endpoint_type = extras.get("endpoint_type")
@@ -362,7 +455,7 @@ class AbstractImporter(Service, abc.ABC):
                 supplier_name=supplier_name,
                 job_key=job_key,
                 started_at=started_at,
-                finished_at=dt.datetime.now(),
+                finished_at=utcnow(),
                 success=True,
                 payload_json=dict(extras),
                 stats=stats,
@@ -401,7 +494,7 @@ class AbstractImporter(Service, abc.ABC):
                     supplier_name=supplier_name,
                     job_key=job_key,
                     started_at=started_at,
-                    finished_at=dt.datetime.now(),
+                    finished_at=utcnow(),
                     success=False,
                     payload_json=dict(extras),
                     failure_message=failure_message,

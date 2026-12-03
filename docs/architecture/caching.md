@@ -150,6 +150,13 @@ fields, see [Applog](../integrations/applog.md#slow-requests).
 
 - Catalogue filter options, per entity kind, public, 300s. See
   [Catalogue filtering](catalog-filters.md#option-caching).
+- Decision-team criteria options (`DecisionTeam.courses`, `levels`, `years`),
+  public, 300s. `cached_list_values` in `shared_code/data_model/fields/list_values.py`
+  is bound with `functools.partial` as a lazy `IS_IN_SET` set, so the options are
+  read per use instead of once when the tables are defined. Its query runs through
+  `executesql`, which the recorder cannot see, so it declares `TableDep("product")`
+  itself. Code reading an `IS_IN_SET`'s `theset` directly must call it when it is
+  callable (`extract_is_in_set_options` does).
 
 `FlagBasedCache` (`py4web/common/fixtures/flag_based_cache.py`) and TypeDAL's
 `builder.cache(ttl=...)` are separate, older mechanisms and don't go through this

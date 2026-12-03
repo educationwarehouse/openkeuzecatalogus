@@ -108,16 +108,23 @@ class RouteStats:
 
     def report(self, day: str) -> list[dict[str, t.Any]]:
         """Rank one day's routes by the time a perfect cache would have saved."""
+        routes = self.routes(day)
+        totals = self.counters.totals(
+            self._key(day, route, kind)
+            for route in routes
+            for kind in ("requests", "seconds", "controller_seconds", "template_seconds")
+        )
+        distinct_counts = self.counters.distinct_counts(self._key(day, route, "signatures") for route in routes)
         rows = []
-        for route in self.routes(day):
-            requests = self.counters.count(self._key(day, route, "requests"))
+        for route in routes:
+            requests = int(totals[self._key(day, route, "requests")])
             if not requests:
                 continue
 
-            distinct = self.counters.distinct_count(self._key(day, route, "signatures"))
-            seconds = self.counters.total(self._key(day, route, "seconds"))
-            controller = self.counters.total(self._key(day, route, "controller_seconds"))
-            template = self.counters.total(self._key(day, route, "template_seconds"))
+            distinct = distinct_counts[self._key(day, route, "signatures")]
+            seconds = totals[self._key(day, route, "seconds")]
+            controller = totals[self._key(day, route, "controller_seconds")]
+            template = totals[self._key(day, route, "template_seconds")]
             mean = seconds / requests
 
             rows.append(

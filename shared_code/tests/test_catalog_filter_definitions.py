@@ -373,7 +373,7 @@ def test_search_and_dynamic_filter_definitions_apply_expected_queries(
         _metadata(slug="q", filter_kind="search", widget_kind="search"), search_context
     )
     assert search_definition.widget_kind == "search"
-    assert search_definition.placeholder == "Zoek op naam, OLID of ISBN"
+    assert search_definition.placeholder == "Zoek op naam of ISBN"
     assert search_definition.parse() == "Algebra"
     assert (
         SearchFilterDefinition(
@@ -382,7 +382,7 @@ def test_search_and_dynamic_filter_definitions_apply_expected_queries(
                 entity_kind="method", table=Method, params={}, option_builder=Method.select(Method.ALL)
             ),
         ).placeholder
-        == "Zoek op naam of OLID"
+        == "Zoek op naam"
     )
     search_rows = search_definition.apply(builder, "Algebra").collect()
     assert [row.olid for row in search_rows] == ["definitions-product-001"]
@@ -427,6 +427,59 @@ def test_search_and_dynamic_filter_definitions_apply_expected_queries(
     assert [row.olid for row in level_rows] == ["definitions-product-001"]
     option_values = {(option.value, option.label) for option in list_definition.options()}
     assert option_values == {("havo", "havo"), ("vmbo", "vmbo")}
+
+
+@pytest.mark.parametrize(
+    ("selected_values", "expected_names"),
+    (
+        ("0.01-10.0", {"free", "one-cent", "below-ten"}),
+        ("0.0-0.01", {"missing"}),
+        (["0.0-0.01", "0.01-10.0"], {"missing", "free", "one-cent", "below-ten"}),
+        ("10.0-15.0", {"ten", "paid"}),
+    ),
+)
+def test_budget_filter_distinguishes_free_and_missing_prices(
+    migrated_db_per_file: None,
+    supplier_factory: t.Callable[..., Supplier],
+    method_factory: t.Callable[..., MethodEd],
+    product_factory: t.Callable[..., ProductEd],
+    selected_values: str | list[str],
+    expected_names: set[str],
+) -> None:
+    """Legacy filter values include free products in the lowest range and NULL only in unknown."""
+    assert migrated_db_per_file is None
+
+    supplier = supplier_factory(name="Budget Supplier", email_domains=["budget-prices.example.test"])
+    method = method_factory(supplier_gid=supplier.gid, olid="budget-price-method", name="Budget Method")
+    prices = {"missing": None, "free": 0.0, "one-cent": 0.01, "below-ten": 9.99, "ten": 10.0, "paid": 12.5}
+
+    for name, price in prices.items():
+        product_factory(
+            supplier_gid=supplier.gid,
+            method_gid=method.gid,
+            olid=f"budget-price-{name}",
+            name=name,
+            recommended_price=price,
+        )
+
+    builder = Product.where(Product.supplier_gid == supplier.gid)
+    budget = BudgetFilterDefinition(
+        _metadata(slug="recommended_price", field_name="recommended_price", handler_key="budget_range"),
+        CatalogFilterContext(
+            entity_kind="product",
+            table=Product,
+            params={"recommended_price": selected_values},
+            option_builder=builder,
+        ),
+    )
+
+    active_value = budget.parse()
+    assert isinstance(active_value, list)
+    assert {row.name for row in budget.apply(builder, active_value).collect()} == expected_names
+    assert budget.options()[:2] == [
+        FilterOption(value="0.0-0.01", label="Onbekend"),
+        FilterOption(value="0.01-10.0", label="€ 0 - € 10"),
+    ]
 
 
 def test_custom_catalog_filter_definitions_filter_and_render_scope_lookups(

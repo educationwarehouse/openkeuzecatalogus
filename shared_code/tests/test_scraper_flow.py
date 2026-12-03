@@ -33,7 +33,12 @@ from shared_code.modules.scrapers.eduv import (
     InvalidEduVProductRow,
     TrackedEduVProductV2_0,
 )
-from shared_code.modules.scrapers.errors import ImportErrorCode
+from shared_code.modules.scrapers.admin_imports import (
+    importer_run_has_skipped,
+    importer_skipped_counts,
+    importer_skipped_groups,
+)
+from shared_code.modules.scrapers.errors import ImportErrorCode, ImportWarningCode
 from shared_code.modules.scrapers.flow import (
     ImportFlow,
     _validate_business_fields,
@@ -43,6 +48,7 @@ from shared_code.modules.scrapers.run_log import record_importer_run
 from shared_code.modules.scrapers.types import ChangeStatus, ImportPriority, ImportStats
 from shared_code.services.images import MockImageStorage
 from shared_code.util.olid import generate, generate_supplier_olid
+from shared_code.util.time import display_today
 
 
 def test_upsert_suppliers_handles_new_changed_unchanged_and_invalid_rows(
@@ -439,6 +445,70 @@ def test_insert_into_effdt_ignores_numeric_noise_but_detects_real_change(
         )
 
 
+def test_insert_into_effdt_replaces_stored_null_priority_with_its_default(
+    migrated_db_per_file: None,
+    db_per_file: TypeDAL,
+) -> None:
+    """A product once stored with priority NULL can be updated again, and cleared rows keep the default."""
+    assert migrated_db_per_file is None
+    flow = ImportFlow.with_injected(db=db_per_file)
+
+    supplier_gid = str(uuid.uuid4())
+    supplier = SupplierEd.insert(
+        gid=supplier_gid,
+        name="Null Priority Supplier",
+        olid=generate_supplier_olid(supplier_gid),
+        email_domains=[f"{uuid.uuid4().hex}.example.test"],
+        endpoint_type="none",
+        status_visions="compleet",
+    )
+    product_gid = str(uuid.uuid4())
+    method_gid = str(uuid.uuid4())
+    ProductEd.insert(
+        gid=product_gid,
+        olid=generate("product", product_gid),
+        name="Null Priority Product",
+        available="leverbaar",
+        supplier_gid=supplier.gid,
+        method_gid=method_gid,
+        recommended_price=10.0,
+        priority=None,
+        prio=ImportPriority.IMPORTER_OK,
+        effstatus=True,
+    )
+    db_per_file.commit()
+
+    changed = flow.insert_into_effdt_if_changed_for_prio(
+        Product,
+        product_gid,
+        {"gid": product_gid, "recommended_price": 12.5},
+        prio=ImportPriority.IMPORTER_OK,
+        last_saved_by="pytest.scrapers.flow",
+    )
+
+    assert changed.status is ChangeStatus.CHANGED
+    latest = ProductEd.where(ProductEd.gid == product_gid).select(orderby=~ProductEd.id).first()
+    assert latest is not None
+    assert latest.recommended_price == 12.5
+    assert latest.priority == 0
+
+    cleared = flow.insert_into_effdt_if_changed_for_prio(
+        Product,
+        product_gid,
+        # a real import always sends the required method reference; only the optional fields are cleared
+        {"gid": product_gid, "name": "Null Priority Product", "supplier_gid": supplier.gid, "method_gid": method_gid},
+        prio=ImportPriority.IMPORTER_OK,
+        last_saved_by="pytest.scrapers.flow",
+        clear_missing_fields=True,
+    )
+
+    assert cleared.status is ChangeStatus.CHANGED
+    latest = ProductEd.where(ProductEd.gid == product_gid).select(orderby=~ProductEd.id).first()
+    assert latest is not None
+    assert latest.recommended_price is None
+    assert latest.priority == 0
+
+
 def _eduv_v2_product(**overrides: t.Any) -> TrackedEduVProductV2_0:
     payload: dict[str, t.Any] = {
         "productId": "9789402054958",
@@ -685,7 +755,7 @@ def test_eduv_product_references_are_unique_in_source_order() -> None:
 
 def test_eduv_recommended_price_uses_typed_prices() -> None:
     importer = EduVImporterV2(base_url="https://catalogus.edu-v.kennisnet.nl/v2/")
-    today = dt.date.today()
+    today = display_today()
     prices = [
         {"priceExcl": amount, "priceIncl": amount, "priceCurrency": "EUR", "validFrom": date.isoformat()}
         for amount, date in (
@@ -700,6 +770,78 @@ def test_eduv_recommended_price_uses_typed_prices() -> None:
 
     future_product = _eduv_v2_product(price=prices[2:])
     assert importer._extract_recommended_price(future_product) == 12.99
+
+
+def test_eduv_tiered_pricing_uses_school_size_tiers_of_the_selected_price() -> None:
+    """BruutTAAL: a base price up to 200 students, then sorted school-size tiers from the current price."""
+    importer = EduVImporterV2(base_url="https://catalogus.edu-v.kennisnet.nl/v2/")
+    today = display_today()
+    product = _eduv_v2_product(
+        productId="8721516857170",
+        price=[
+            {
+                "priceExcl": 70.0,
+                "priceIncl": 84.7,
+                "priceCurrency": "EUR",
+                "validFrom": (today - dt.timedelta(days=365)).isoformat(),
+                "priceType": "standard",
+            },
+            {
+                "priceExcl": 74.38,
+                "priceIncl": 90.0,
+                "priceCurrency": "EUR",
+                "validFrom": today.isoformat(),
+                "priceType": "schoolSize",
+                "schoolSizePricing": [
+                    {"qty": 750, "priceExcl": 322.31, "priceIncl": 390.0},
+                    {"qty": 200, "priceExcl": 157.02, "priceIncl": 190.0},
+                    {"qty": 400, "priceExcl": 239.67, "priceIncl": 290.0},
+                ],
+            },
+        ],
+    )
+
+    assert importer._extract_recommended_price(product) == 90.0
+    assert importer._extract_recommended_price_excl(product) == 74.38
+    assert importer._extract_tiered_pricing(product) == {
+        "price_type": "schoolSize",
+        "tiers": [
+            {"qty": 200, "price_excl": 157.02, "price_incl": 190.0},
+            {"qty": 400, "price_excl": 239.67, "price_incl": 290.0},
+            {"qty": 750, "price_excl": 322.31, "price_incl": 390.0},
+        ],
+    }
+
+
+def test_eduv_tiered_pricing_supports_order_tiers_and_skips_prices_without_tiers() -> None:
+    """Order tiers are kept; standard prices and tierless price types store no tiers."""
+    importer = EduVImporterV2(base_url="https://catalogus.edu-v.kennisnet.nl/v2/")
+    base_price = {"priceExcl": 29.65, "priceIncl": 31.43, "priceCurrency": "EUR", "validFrom": "2025-08-01"}
+
+    tier_product = _eduv_v2_product(
+        price=[
+            base_price
+            | {
+                "priceType": "tier",
+                "tierPricing": [
+                    {"qty": 10, "priceExcl": 27.5, "priceIncl": 29.15},
+                    {"priceExcl": 25.0, "priceIncl": 26.5},
+                ],
+            }
+        ]
+    )
+    assert importer._extract_tiered_pricing(tier_product) == {
+        "price_type": "tier",
+        "tiers": [{"qty": 10, "price_excl": 27.5, "price_incl": 29.15}],
+    }
+
+    standard_product = _eduv_v2_product(price=[base_price | {"priceType": "standard"}])
+    assert importer._extract_tiered_pricing(standard_product) is None
+
+    tierless_product = _eduv_v2_product(price=[base_price | {"priceType": "schoolSize", "schoolSizePricing": []}])
+    assert importer._extract_tiered_pricing(tierless_product) is None
+
+    assert importer._extract_tiered_pricing(_eduv_v2_product()) is None
 
 
 def test_eduv_typed_media_and_license_helpers() -> None:
@@ -931,6 +1073,86 @@ def test_cdn_image_upload_stats_track_success_failure_and_run_counts(
     assert ImporterRunEvent.where(run_gid=run.gid, event_type="warning", metric="image_upload_failed").exists()
 
 
+class CountingImageStorage(MockImageStorage):
+    """Local image storage that records which source URLs were downloaded."""
+
+    def __init__(self, storage_path: Path) -> None:
+        """Start with no recorded downloads."""
+        super().__init__(storage_path)
+        self.downloaded_urls: list[str] = []
+
+    def upload_from_url(self, isbn: str, source_url: str, original_filename: str | None = None) -> tuple[str, str]:
+        """Record the download before storing it like the local mock does."""
+        self.downloaded_urls.append(source_url)
+        return super().upload_from_url(isbn, source_url, original_filename)
+
+
+def test_image_sync_only_handles_imported_products_and_downloads_a_broken_url_once(
+    migrated_db_per_file: None,
+    db_per_file: TypeDAL,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A feed reusing one broken image URL must not download it per product, nor touch other products."""
+    assert migrated_db_per_file is None
+    monkeypatch.setenv("IMAGE_STORAGE_HASH_SALT", "pytest-image-scope")
+
+    supplier_gid = str(uuid.uuid4())
+    supplier = SupplierEd.insert(
+        gid=supplier_gid,
+        name="Image Scope Supplier",
+        olid=generate_supplier_olid(supplier_gid),
+        email_domains=[f"{uuid.uuid4().hex}.example.test"],
+        endpoint_type="edu-v",
+        status_visions="compleet",
+    )
+    method_gid = str(uuid.uuid4())
+    broken_logo = (tmp_path / "logo-missing.svg").as_uri()
+    other_source = tmp_path / "other.jpg"
+    other_source.write_bytes(b"image bytes")
+
+    products = {
+        "first": ("9789402054971", broken_logo),
+        "second": ("9789402054972", broken_logo),
+        "not imported": ("9789402054973", other_source.as_uri()),
+    }
+    for isbn, image_url in products.values():
+        ProductEd.insert(
+            gid=str(uuid.uuid4()),
+            olid=generate("product", isbn),
+            isbn=isbn,
+            name=f"Image product {isbn}",
+            available="leverbaar",
+            supplier_gid=supplier.gid,
+            method_gid=method_gid,
+            image_url=image_url,
+            prio=ImportPriority.IMPORTER_OK,
+            effstatus=True,
+        )
+    db_per_file.commit()
+
+    storage = CountingImageStorage(tmp_path / "cdn")
+    importer = EduVImporterV2.with_injected(
+        base_url="https://catalogus.edu-v.kennisnet.nl/v2/",
+        supplier_gid=supplier.gid,
+        db=db_per_file,
+        image_storage=storage,
+        auth_adapter=AuthAdapter.for_service("pytest.scraper_flow"),
+    )
+
+    image_stats = importer.sync_images_to_cdn(
+        product_olids={generate("product", products["first"][0]), generate("product", products["second"][0])},
+    )
+
+    failed_warnings = [warning for warning in importer._warnings if warning.warning_code == "image_upload_failed"]
+
+    assert storage.downloaded_urls == [broken_logo]
+    assert image_stats.attempted == 2
+    assert image_stats.failed == 2
+    assert image_stats.uploaded == 0
+    assert len(failed_warnings) == 2
+
+
 def test_run_log_method_product_counts_match_per_method_counting(
     migrated_db_per_file: None,
     db_per_file: TypeDAL,
@@ -1013,3 +1235,105 @@ def test_run_log_method_product_counts_match_per_method_counting(
     recorded_supplier_counts = {row.metric: int(row.value) for row in supplier_count_rows}
     assert recorded_supplier_counts["method_count"] == len(methods)
     assert recorded_supplier_counts["product_count"] == sum(expected_counts.values())
+
+
+def test_skipped_rows_keep_every_reason_and_persist_per_supplier(
+    migrated_db_per_file: None,
+    db_per_file: TypeDAL,
+    supplier_factory: t.Callable[..., Supplier],
+) -> None:
+    """Skipped rows should be reported with all their reasons and stored as one event per supplier."""
+    assert migrated_db_per_file is None
+    flow = ImportFlow.with_injected(db=db_per_file)
+
+    supplier = supplier_factory(name="Skipped Rows Supplier", email_domains=["skipped-rows.example.test"])
+    suffix = uuid.uuid4().hex[:8]
+    method_gid = str(uuid.uuid4())
+    method_olid = generate("method", method_gid)
+
+    stats = flow.import_methods_and_products(
+        methods=[
+            {
+                "gid": method_gid,
+                "supplier_gid": supplier.gid,
+                "olid": method_olid,
+                "name": "PO methode",
+                "levels": ["PO"],
+            },
+        ],
+        products=[
+            {
+                "supplier_gid": supplier.gid,
+                "olid": f"po-only-{suffix}",
+                "name": "Alleen PO",
+                "method_olid": method_olid,
+                "levels": ["PO"],
+            },
+            {
+                "supplier_gid": supplier.gid,
+                "olid": f"po-invalid-{suffix}",
+                "method_olid": method_olid,
+                "levels": ["PO"],
+                "_errors": [ImportErrorCode.ROW_VALIDATION_FAILED],
+            },
+            {
+                "supplier_gid": supplier.gid,
+                "olid": f"invalid-{suffix}",
+                "method_olid": method_olid,
+                "levels": ["havo"],
+                "_errors": [ImportErrorCode.ROW_VALIDATION_FAILED],
+            },
+        ],
+        prio=ImportPriority.IMPORTER_OK,
+        last_saved_by="pytest.scrapers.skipped",
+        mark_removed=False,
+    )
+
+    assert stats.methods.skipped == 1
+    assert stats.products.skipped == 3
+    assert stats.supplier_type_stats[supplier.gid].products.skipped == 3
+    assert {(skipped.entity_type, skipped.entity_olid): skipped.reasons for skipped in stats.skipped_entities} == {
+        ("method", method_olid): [ImportWarningCode.PO_ONLY_LEVELS],
+        ("product", f"po-only-{suffix}"): [ImportWarningCode.PO_ONLY_LEVELS],
+        ("product", f"po-invalid-{suffix}"): [
+            ImportWarningCode.PO_ONLY_LEVELS,
+            ImportWarningCode.EDUV_VALIDATION_FAILED,
+        ],
+        ("product", f"invalid-{suffix}"): [ImportWarningCode.EDUV_VALIDATION_FAILED],
+    }
+
+    now = dt.datetime.now()
+    run_gid = record_importer_run(
+        db_per_file,
+        source="pytest-skipped-rows",
+        endpoint_type="edu-v",
+        supplier_gid=supplier.gid,
+        supplier_name=supplier.name,
+        job_key=f"pytest-skipped-rows-{suffix}",
+        started_at=now,
+        finished_at=now,
+        success=True,
+        payload_json={},
+        stats=stats,
+    )
+
+    assert ImporterRunEvent.where(run_gid=run_gid, event_type="skipped").count() == 2
+    assert importer_run_has_skipped(run_gid, supplier_gid=supplier.gid)
+    assert importer_skipped_counts(run_gid) == {
+        run_gid: [{"entity_type": "method", "count": 1}, {"entity_type": "product", "count": 3}],
+    }
+
+    groups = {group["entity_type"]: group for group in importer_skipped_groups(run_gid)[run_gid]}
+    assert groups["method"]["supplier_name"] == supplier.name
+    assert groups["method"]["items"] == [
+        {
+            "olid": method_olid,
+            "name": "PO methode",
+            "reasons": [{"code": "po_only_levels", "label": "Alleen PO-niveaus"}],
+        },
+    ]
+    assert [(item["olid"], [reason["code"] for reason in item["reasons"]]) for item in groups["product"]["items"]] == [
+        (f"po-only-{suffix}", ["po_only_levels"]),
+        (f"po-invalid-{suffix}", ["po_only_levels", "eduv_validation_failed"]),
+        (f"invalid-{suffix}", ["eduv_validation_failed"]),
+    ]

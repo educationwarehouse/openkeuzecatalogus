@@ -1,0 +1,34 @@
+# Sigrid analysis scope
+# Testomgeving: ew-okl-testingggg
+
+# Gebruik de standaard uitsluitingen van Sigrid
+default_excludes: true
+
+# Sluit gegenereerde bestanden uit van codekwaliteitsanalyse
+exclude:
+  - ".*/__pycache__/.*"
+  - ".*/[.]venv/.*"
+  - ".*/[.]sigrid/.*"
+
+# Open Source Health
+dependencychecker:
+  enabled: true
+  transitive: true
+  blocklist:
+    - "^edwh$"
+    - "^edwh-.*"
+    - ".*educationwarehouse.*"
+  source: sbom
+
+# Security-analyse
+thirdpartyfindings:
+  enabled: true
+
+# Architecture Quality
+architecture:
+  disabled_metrics:
+    - knowledge_awareness
+    - team_stability
+  enabled: true
+  duplication: true
+  co_evolution: true
